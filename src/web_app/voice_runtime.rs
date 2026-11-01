@@ -150,6 +150,7 @@ fn begin_command_recording(app: &AppHandle) -> Result<VoiceSession, String> {
         config.command_silence_seconds,
         config.voice_owner_filter,
         config.voice_playback_filter,
+        &config.voice_input_device,
     )
     .map_err(error)
 }
@@ -193,6 +194,7 @@ fn begin_normal_recording(
         config.voice_silence_seconds,
         config.voice_owner_filter,
         config.voice_playback_filter,
+        &config.voice_input_device,
         Duration::from_secs(if started_by_command { 45 } else { 15 }),
     )
     .map_err(error)?;
@@ -308,8 +310,10 @@ pub(super) async fn register_voice_profile(
     state: State<'_, WebState>,
 ) -> Result<(), String> {
     use tauri::Emitter;
-    let playback_filter = state.config.lock().map_err(error)?.voice_playback_filter;
-    let receiver = voice_identity::start_enrollment(playback_filter).map_err(error)?;
+    let config = state.config.lock().map_err(error)?.clone();
+    let receiver =
+        voice_identity::start_enrollment(config.voice_playback_filter, &config.voice_input_device)
+            .map_err(error)?;
     tauri::async_runtime::spawn_blocking(move || {
         for event in receiver {
             match event {
@@ -423,10 +427,11 @@ pub(super) fn process_voice_text(
         );
         return false;
     }
-    if let Some(language) = translation_language::same_language_pair(
+    let same_language = translation_language::same_language_pair(
         &config.source_language,
         &config.translation_language,
-    ) {
+    );
+    if let Some(language) = same_language {
         if !translation_language::accepts_same_language_text(query, language) {
             show_voice(
                 app,
@@ -441,8 +446,6 @@ pub(super) fn process_voice_text(
             );
             return false;
         }
-        output_voice(app, query.into(), query.into(), config);
-        return false;
     }
     let source = if config.source_language == "auto" {
         translation_language::detect_source_language(query)
@@ -506,6 +509,10 @@ pub(super) fn process_voice_text(
             output_voice(app, query.into(), result, config);
             return false;
         }
+    }
+    if same_language.is_some() {
+        output_voice(app, query.into(), query.into(), config);
+        return false;
     }
     if !config.ai_translation || config.translation_language.is_empty() {
         show_voice(

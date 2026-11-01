@@ -10,6 +10,60 @@ struct SubtitleTranslation {
     result: Result<String, String>,
 }
 
+/// Subtitle translations use the same cache and AI review as microphone speech.
+/// A known recognition language is required so the pair cannot enter the wrong library.
+fn subtitle_cache_request(
+    config: &UiConfig,
+    original: &str,
+    translated: &str,
+    session_id: u64,
+    previous: Option<String>,
+) -> Option<VoiceCacheRequest> {
+    let original = original.trim();
+    let translated = translated.trim();
+    if original == translated
+        || voice_word_cache::is_obviously_bad(original)
+        || voice_word_cache::is_obviously_bad(translated)
+    {
+        return None;
+    }
+    let target = if config.source_language == "auto" {
+        "cn"
+    } else {
+        config.source_language.as_str()
+    };
+    let configured = if config.system_audio_language == "target" {
+        config.translation_language.as_str()
+    } else {
+        config.system_audio_language.as_str()
+    };
+    let source = match translation_language::detect_source_language(original) {
+        Some(language) => language,
+        None if !matches!(configured, "auto" | "")
+            && translation_language::accepts_same_language_text(original, configured) =>
+        {
+            configured
+        }
+        None => return None,
+    };
+    if source == target || translation_language::normalize_language_code(source).is_empty() {
+        return None;
+    }
+    Some(VoiceCacheRequest {
+        candidate: AiCandidate {
+            source: original.to_owned(),
+            translated: translated.to_owned(),
+            pronunciation: String::new(),
+            source_language_code: target.to_owned(),
+            language_code: source.to_owned(),
+            direction: ai::TranslationDirection::Reverse,
+        },
+        session_id,
+        previous,
+        next: None,
+    })
+}
+
 #[tauri::command]
 pub(super) fn get_system_audio_display(state: State<'_, WebState>) -> Result<VoiceDisplay, String> {
     state
@@ -142,6 +196,10 @@ fn hide_subtitle(app: &AppHandle) {
 
 pub(super) fn start_system_audio_worker(app: AppHandle) {
     std::thread::spawn(move || {
+        let session_seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
         let (translation_tx, translation_rx) = mpsc::channel::<SubtitleTranslation>();
         let mut session: Option<VoiceSession> = None;
         let mut active_settings: Option<(String, u32, String, String)> = None;
@@ -159,6 +217,7 @@ pub(super) fn start_system_audio_worker(app: AppHandle) {
         let mut retry_at = Instant::now();
         let mut was_enabled = false;
         let mut recent_text: Option<(String, Instant)> = None;
+        let mut previous_cached_subtitle: Option<String> = None;
         let mut awaiting_audio_since: Option<Instant> = None;
         loop {
             let config = match app.state::<WebState>().config.lock() {
@@ -181,6 +240,7 @@ pub(super) fn start_system_audio_worker(app: AppHandle) {
             if !config.system_audio_monitor {
                 if was_enabled {
                     generation = generation.wrapping_add(1);
+                    previous_cached_subtitle = None;
                     hide_subtitle(&app);
                     hide_at = None;
                     awaiting_audio_since = None;
@@ -200,6 +260,7 @@ pub(super) fn start_system_audio_worker(app: AppHandle) {
                     }
                 }
                 if active_settings.as_ref() != Some(&settings) {
+                    previous_cached_subtitle = None;
                     if let Some(active) = &mut session {
                         if !active.stopping {
                             active.stop();
@@ -217,6 +278,7 @@ pub(super) fn start_system_audio_worker(app: AppHandle) {
                     ) {
                         Ok(started) => {
                             generation = generation.wrapping_add(1);
+                            previous_cached_subtitle = None;
                             latest_utterance = 0;
                             latest_final_id = 0;
                             latest_partial_id = 0;
@@ -252,6 +314,7 @@ pub(super) fn start_system_audio_worker(app: AppHandle) {
 
             if browser_active != browser_was_active {
                 generation = generation.wrapping_add(1);
+                previous_cached_subtitle = None;
                 latest_visible_seq = 0;
                 last_browser_text.clear();
                 pending_browser_translation = None;
@@ -575,6 +638,22 @@ pub(super) fn start_system_audio_worker(app: AppHandle) {
                     Ok(text) => (text, String::new()),
                     Err(reason) => (String::new(), format!("字幕翻译失败：{reason}")),
                 };
+                if let Some(request) = subtitle_cache_request(
+                    &config,
+                    &translated.original,
+                    &result,
+                    session_seed.wrapping_add(generation),
+                    previous_cached_subtitle.clone(),
+                ) && let Some(sender) = app
+                    .state::<WebState>()
+                    .voice_cache
+                    .lock()
+                    .ok()
+                    .and_then(|value| value.clone())
+                    && sender.send(CacheCommand::Candidate(request)).is_ok()
+                {
+                    previous_cached_subtitle = Some(translated.original.clone());
+                }
                 show_subtitle(
                     &app,
                     VoiceDisplay {
@@ -596,7 +675,8 @@ pub(super) fn start_system_audio_worker(app: AppHandle) {
 
 #[cfg(test)]
 mod tests {
-    use super::{UiConfig, recognition_language};
+    use super::{UiConfig, recognition_language, subtitle_cache_request};
+    use crate::ai::TranslationDirection;
 
     #[test]
     fn subtitle_language_follows_target_unless_overridden() {
@@ -608,5 +688,27 @@ mod tests {
         assert_eq!(recognition_language(&config), "ja");
         config.system_audio_language = "auto".into();
         assert_eq!(recognition_language(&config), "auto");
+    }
+
+    #[test]
+    fn reviewed_subtitle_uses_recognized_language_as_library_key() {
+        let mut config = UiConfig::default();
+        config.source_language = "cn".into();
+        config.translation_language = "ko".into();
+        config.system_audio_language = "target".into();
+        let request = subtitle_cache_request(&config, "안녕하세요", "你好", 7, None).unwrap();
+        assert_eq!(request.candidate.source_language_code, "cn");
+        assert_eq!(request.candidate.language_code, "ko");
+        assert_eq!(request.candidate.direction, TranslationDirection::Reverse);
+        assert!(subtitle_cache_request(&config, "안녕하세요", "안녕하세요", 7, None).is_none());
+        assert!(subtitle_cache_request(&config, "[no_speech]", "你好", 7, None).is_none());
+        config.system_audio_language = "ja".into();
+        assert_eq!(
+            subtitle_cache_request(&config, "안녕하세요", "你好", 7, None)
+                .unwrap()
+                .candidate
+                .language_code,
+            "ko"
+        );
     }
 }

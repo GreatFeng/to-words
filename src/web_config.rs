@@ -32,6 +32,7 @@ pub(crate) struct UiConfig {
     pub(crate) voice_hold_to_talk: bool,
     pub(crate) voice_owner_filter: bool,
     pub(crate) voice_playback_filter: bool,
+    pub(crate) voice_input_device: String,
     pub(crate) system_audio_monitor: bool,
     pub(crate) system_audio_translate: bool,
     pub(crate) system_audio_device: String,
@@ -74,6 +75,7 @@ impl Default for UiConfig {
             voice_hold_to_talk: false,
             voice_owner_filter: false,
             voice_playback_filter: false,
+            voice_input_device: String::new(),
             system_audio_monitor: false,
             system_audio_translate: false,
             system_audio_device: String::new(),
@@ -392,6 +394,16 @@ mod tests {
         assert_eq!(saved["system_audio_monitor"], true);
         assert_eq!(saved["system_audio_translate"], true);
         assert_eq!(saved["system_audio_device"], "selected-output");
+    }
+
+    #[test]
+    fn existing_settings_use_default_microphone_until_user_selects_one() {
+        let mut old: UiConfig = serde_json::from_str("{}").unwrap();
+        assert!(old.voice_input_device.is_empty());
+        old.voice_input_device = "bluetooth-device-id".into();
+        let saved = serde_json::to_string(&old).unwrap();
+        let loaded: UiConfig = serde_json::from_str(&saved).unwrap();
+        assert_eq!(loaded.voice_input_device, "bluetooth-device-id");
     }
 
     #[test]

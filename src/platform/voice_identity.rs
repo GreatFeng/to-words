@@ -264,11 +264,15 @@ fn split_turns(samples: &[i16]) -> Vec<(usize, usize)> {
 }
 
 #[cfg(windows)]
-pub(crate) fn start_enrollment(playback_filter: bool) -> Result<Receiver<EnrollmentEvent>> {
+pub(crate) fn start_enrollment(
+    playback_filter: bool,
+    device_id: &str,
+) -> Result<Receiver<EnrollmentEvent>> {
     let model = require_model()?;
+    let device_id = device_id.to_owned();
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {
-        let result = enroll(model, playback_filter, &sender);
+        let result = enroll(model, playback_filter, &device_id, &sender);
         let _ = sender.send(EnrollmentEvent::Finished(result));
     });
     Ok(receiver)
@@ -278,17 +282,19 @@ pub(crate) fn start_enrollment(playback_filter: bool) -> Result<Receiver<Enrollm
 fn enroll(
     model: std::path::PathBuf,
     playback_filter: bool,
+    device_id: &str,
     events: &mpsc::Sender<EnrollmentEvent>,
 ) -> Result<()> {
     let trace = VoiceTrace::new("speaker_enrollment")?;
     let stop = Arc::new(AtomicBool::new(false));
     let worker_stop = Arc::clone(&stop);
     let (audio_tx, audio_rx) = mpsc::channel();
+    let device_id = device_id.to_owned();
     let worker = std::thread::spawn(move || {
         if playback_filter {
-            voice_aec::record(worker_stop, audio_tx, true, trace)
+            voice_aec::record(worker_stop, audio_tx, true, trace, &device_id)
         } else {
-            voice::record_microphone(worker_stop, audio_tx, true, trace)
+            voice::record_microphone(worker_stop, audio_tx, true, trace, &device_id)
         }
     });
     let mut gate = SpeechGate::new(0.7, true);
@@ -342,7 +348,10 @@ fn enroll(
 }
 
 #[cfg(not(windows))]
-pub(crate) fn start_enrollment(_playback_filter: bool) -> Result<Receiver<EnrollmentEvent>> {
+pub(crate) fn start_enrollment(
+    _playback_filter: bool,
+    _device_id: &str,
+) -> Result<Receiver<EnrollmentEvent>> {
     bail!("声纹注册仅支持 Windows")
 }
 

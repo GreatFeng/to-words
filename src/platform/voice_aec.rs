@@ -16,14 +16,21 @@ pub(crate) fn record(
     sender: Sender<Vec<i16>>,
     keep_input: bool,
     trace: VoiceTrace,
+    device_id: &str,
 ) -> Result<()> {
-    match record_hardware(Arc::clone(&stop), sender.clone(), keep_input, trace.clone()) {
+    match record_hardware(
+        Arc::clone(&stop),
+        sender.clone(),
+        keep_input,
+        trace.clone(),
+        device_id,
+    ) {
         Ok(()) => Ok(()),
         Err(hardware_error) if !stop.load(Ordering::Acquire) => {
             trace.record(0, "hardware_aec", None, "software_fallback");
-            voice_software_aec::record(stop, sender, keep_input, trace).with_context(|| {
-                format!("硬件回声消除不可用（{hardware_error:#}），软件消除也无法启动")
-            })
+            voice_software_aec::record(stop, sender, keep_input, trace, device_id).with_context(
+                || format!("硬件回声消除不可用（{hardware_error:#}），软件消除也无法启动"),
+            )
         }
         Err(error) => Err(error),
     }
@@ -35,19 +42,18 @@ fn record_hardware(
     sender: Sender<Vec<i16>>,
     keep_input: bool,
     trace: VoiceTrace,
+    device_id: &str,
 ) -> Result<()> {
     use wasapi::{
-        AudioClientProperties, DeviceEnumerator, Direction, Role, SampleType, StreamCategory,
-        StreamMode, WaveFormat, initialize_mta,
+        AudioClientProperties, DeviceEnumerator, Direction, SampleType, StreamCategory, StreamMode,
+        WaveFormat, initialize_mta,
     };
 
     initialize_mta()
         .ok()
         .context("无法初始化 Windows 音频线程")?;
     let devices = DeviceEnumerator::new().context("无法列举音频设备")?;
-    let microphone = devices
-        .get_default_device_for_role(&Direction::Capture, &Role::Communications)
-        .context("没有默认通信麦克风")?;
+    let microphone = crate::platform::voice_input::select_device(&devices, device_id)?;
     let mut client = microphone
         .get_iaudioclient()
         .context("无法打开通信麦克风")?;
@@ -121,6 +127,7 @@ pub(crate) fn record(
     _sender: Sender<Vec<i16>>,
     _keep_input: bool,
     _trace: VoiceTrace,
+    _device_id: &str,
 ) -> Result<()> {
     anyhow::bail!("回声消除仅支持 Windows")
 }

@@ -184,6 +184,7 @@ pub(crate) fn start(
     silence_seconds: f32,
     owner_filter: bool,
     playback_filter: bool,
+    input_device: &str,
 ) -> Result<VoiceSession> {
     start_with_idle_timeout(
         keep_input,
@@ -194,6 +195,7 @@ pub(crate) fn start(
         silence_seconds,
         owner_filter,
         playback_filter,
+        input_device,
         Duration::from_secs(15),
     )
 }
@@ -207,6 +209,7 @@ pub(crate) fn start_with_idle_timeout(
     silence_seconds: f32,
     owner_filter: bool,
     playback_filter: bool,
+    input_device: &str,
     no_speech_timeout: Duration,
 ) -> Result<VoiceSession> {
     start_with_source(
@@ -218,6 +221,7 @@ pub(crate) fn start_with_idle_timeout(
         silence_seconds,
         owner_filter,
         playback_filter,
+        input_device,
         false,
         None,
         no_speech_timeout,
@@ -239,6 +243,7 @@ pub(crate) fn start_playback(
         silence_seconds,
         false,
         false,
+        "",
         true,
         Some(playback_device),
         Duration::from_secs(15),
@@ -254,6 +259,7 @@ fn start_with_source(
     silence_seconds: f32,
     owner_filter: bool,
     playback_filter: bool,
+    input_device: &str,
     system_playback: bool,
     playback_device: Option<&str>,
     no_speech_timeout: Duration,
@@ -277,6 +283,7 @@ fn start_with_source(
     let language = whisper_language(language).to_string();
     let strict_language = strict_language.map(str::to_owned);
     let playback_device = playback_device.unwrap_or_default().to_owned();
+    let input_device = input_device.to_owned();
     let trace_name = match &engine {
         RecognitionEngine::SenseVoice(_, model, _) => model
             .file_name()
@@ -396,9 +403,21 @@ fn start_with_source(
             if system_playback {
                 voice_software_aec::record_playback(recorder_stop, audio_sender, &playback_device)
             } else if playback_filter {
-                voice_aec::record(recorder_stop, audio_sender, keep_input, recorder_trace)
+                voice_aec::record(
+                    recorder_stop,
+                    audio_sender,
+                    keep_input,
+                    recorder_trace,
+                    &input_device,
+                )
             } else {
-                record_microphone(recorder_stop, audio_sender, keep_input, recorder_trace)
+                record_microphone(
+                    recorder_stop,
+                    audio_sender,
+                    keep_input,
+                    recorder_trace,
+                    &input_device,
+                )
             }
         });
         let mut gate = if system_playback {
@@ -1132,6 +1151,32 @@ pub(crate) fn record_microphone(
     sender: mpsc::Sender<Vec<i16>>,
     keep_input: bool,
     trace: VoiceTrace,
+    device_id: &str,
+) -> Result<()> {
+    // Keep the old waveIn path as a fallback for devices without WASAPI format conversion.
+    match crate::platform::voice_input::record(
+        Arc::clone(&stop),
+        sender.clone(),
+        keep_input,
+        trace.clone(),
+        device_id,
+    ) {
+        Ok(()) => Ok(()),
+        Err(error) if device_id.is_empty() && !stop.load(Ordering::Acquire) => {
+            trace.record(0, "microphone_wasapi", None, "legacy_fallback");
+            record_microphone_wavein(stop, sender, keep_input, trace)
+                .with_context(|| format!("Windows 音频采集失败（{error:#}），旧版录音也不可用"))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(windows)]
+fn record_microphone_wavein(
+    stop: Arc<AtomicBool>,
+    sender: mpsc::Sender<Vec<i16>>,
+    keep_input: bool,
+    trace: VoiceTrace,
 ) -> Result<()> {
     use windows_sys::Win32::Media::Audio::{
         CALLBACK_NULL, HWAVEIN, WAVE_FORMAT_PCM, WAVE_MAPPER, WAVEFORMATEX, WAVEHDR, WHDR_DONE,
@@ -1263,6 +1308,7 @@ pub(crate) fn record_microphone(
     _sender: mpsc::Sender<Vec<i16>>,
     _keep_input: bool,
     _trace: VoiceTrace,
+    _device_id: &str,
 ) -> Result<()> {
     bail!("语音识别目前仅支持 Windows")
 }

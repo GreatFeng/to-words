@@ -20,6 +20,7 @@ pub(crate) fn record(
     sender: Sender<Vec<i16>>,
     keep_input: bool,
     trace: VoiceTrace,
+    device_id: &str,
 ) -> Result<()> {
     use sonora::config::{EchoCanceller, NoiseSuppression, NoiseSuppressionLevel};
     use sonora::{AudioProcessing, Config, StreamConfig};
@@ -59,8 +60,9 @@ pub(crate) fn record(
     let (mic_tx, mic_rx) = mpsc::channel();
     let mic_stop = Arc::clone(&stop);
     let mic_trace = trace.clone();
+    let device_id = device_id.to_owned();
     let mic_worker = std::thread::spawn(move || {
-        voice::record_microphone(mic_stop, mic_tx, keep_input, mic_trace)
+        voice::record_microphone(mic_stop, mic_tx, keep_input, mic_trace, &device_id)
     });
     trace.record(0, "software_aec_ready", None, "ok");
 

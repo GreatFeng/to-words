@@ -465,7 +465,7 @@ pub(crate) fn translate_selected_text(
     Ok((translated.to_owned(), pronunciation.to_owned()))
 }
 
-/// Translate recognized playback speech for subtitles without adding it to the word library.
+/// Translate recognized playback speech; the caller may queue a later word-library review.
 pub(crate) fn translate_subtitle_text(
     recognized: &str,
     language_code: &str,

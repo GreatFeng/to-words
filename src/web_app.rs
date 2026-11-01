@@ -217,6 +217,15 @@ fn list_audio_output_devices() -> Result<Vec<tts_output::AudioOutputDevice>, Str
 }
 
 #[tauri::command]
+async fn list_audio_input_devices()
+-> Result<Vec<crate::platform::voice_input::AudioInputDevice>, String> {
+    tauri::async_runtime::spawn_blocking(crate::platform::voice_input::list_devices)
+        .await
+        .map_err(error)?
+        .map_err(error)
+}
+
+#[tauri::command]
 async fn synthesize_windows(
     voice_id: String,
     text: String,
@@ -945,6 +954,7 @@ pub(crate) fn run() -> anyhow::Result<()> {
             list_local_tts_voices,
             list_windows_tts_voices,
             list_audio_output_devices,
+            list_audio_input_devices,
             synthesize_piper,
             synthesize_windows,
             set_mic_tts_enabled,

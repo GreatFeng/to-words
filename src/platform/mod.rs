@@ -18,6 +18,7 @@ pub(crate) mod tts_output;
 pub(crate) mod voice;
 pub(crate) mod voice_aec;
 pub(crate) mod voice_identity;
+pub(crate) mod voice_input;
 pub(crate) mod voice_metrics;
 pub(crate) mod voice_output;
 pub(crate) mod voice_path_compat;

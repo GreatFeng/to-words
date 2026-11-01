@@ -35,6 +35,7 @@ export type UiConfig = {
   voice_hold_to_talk: boolean;
   voice_owner_filter: boolean;
   voice_playback_filter: boolean;
+  voice_input_device: string;
   system_audio_monitor: boolean;
   system_audio_translate: boolean;
   system_audio_device: string;
@@ -62,6 +63,7 @@ export type SubtitleBounds = { x: number; y: number; width: number; height: numb
 export type LanguageOption = { code: string; name: string };
 export type LocalTtsVoice = { id: string; name: string; lang: string };
 export type AudioOutputDevice = { id: string; name: string };
+export type AudioInputDevice = { id: string; name: string };
 export type OcrResult = { original: string; translation: string; status: string; show_original: boolean };
 export type OcrSnapshot = { image: string; generation: number };
 export type OcrRectangle = { x: number; y: number; width: number; height: number };
@@ -72,6 +74,7 @@ export const api = {
   localTtsVoices: () => invoke<LocalTtsVoice[]>("list_local_tts_voices"),
   windowsTtsVoices: () => invoke<LocalTtsVoice[]>("list_windows_tts_voices"),
   audioOutputDevices: () => invoke<AudioOutputDevice[]>("list_audio_output_devices"),
+  audioInputDevices: () => invoke<AudioInputDevice[]>("list_audio_input_devices"),
   synthesizePiper: (voiceId: string, text: string) => invoke<string>("synthesize_piper", { voiceId, text }),
   synthesizeWindows: (voiceId: string, text: string) => invoke<string>("synthesize_windows", { voiceId, text }),
   saveConfig: (config: UiConfig) => invoke<void>("save_config", { config }),

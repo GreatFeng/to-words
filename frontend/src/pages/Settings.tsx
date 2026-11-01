@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { api, type AudioOutputDevice, type LanguageOption, type LocalTtsVoice, type UiConfig } from "../api";
+import { api, type AudioInputDevice, type AudioOutputDevice, type LanguageOption, type LocalTtsVoice, type UiConfig } from "../api";
 import { t } from "../i18n";
 import { availableVoices, findConfiguredVoice, findLocalVoice, speechLanguage } from "../localSpeech";
 import { LibraryPage } from "./Library";
@@ -96,6 +96,7 @@ export function SettingsPage() {
   const [localTtsVoices, setLocalTtsVoices] = useState<LocalTtsVoice[]>([]);
   const [windowsTtsVoices, setWindowsTtsVoices] = useState<LocalTtsVoice[]>([]);
   const [audioDevices, setAudioDevices] = useState<AudioOutputDevice[]>([]);
+  const [inputDevices, setInputDevices] = useState<AudioInputDevice[]>([]);
   const [playbackError, setPlaybackError] = useState("");
   const previewAudio = useRef<HTMLAudioElement | null>(null);
   const micTogglePending = useRef(false);
@@ -161,6 +162,7 @@ export function SettingsPage() {
     void api.localTtsVoices().then(setLocalTtsVoices).catch(error => setPlaybackError(String(error)));
     void api.windowsTtsVoices().then(setWindowsTtsVoices).catch(error => setPlaybackError(String(error)));
     void api.audioOutputDevices().then(setAudioDevices).catch(error => setPlaybackError(String(error)));
+    void api.audioInputDevices().then(setInputDevices).catch(error => setPlaybackError(String(error)));
     const synthesis = window.speechSynthesis;
     if (!synthesis) { setPlaybackVoices([]); return; }
     let cancelled = false;
@@ -331,6 +333,14 @@ export function SettingsPage() {
                 {languages.map(item => <option key={item.code} value={item.code}>{item.name}</option>)}
               </select>
             </label>
+            <label className="grid gap-2 text-sm">{label("麦克风设备")}
+              <select className="field" value={config.voice_input_device} onChange={event => update("voice_input_device", event.target.value)}>
+                <option value="">{label("Windows 默认通信麦克风")}</option>
+                {config.voice_input_device && !inputDevices.some(device => device.id === config.voice_input_device)
+                  && <option value={config.voice_input_device} disabled>{label("已保存的设备不可用")}</option>}
+                {inputDevices.map(device => <option key={device.id} value={device.id}>{device.name}</option>)}
+              </select>
+            </label>
             <Switch label={label("是否保持语音输入")} checked={config.voice_keep_input} onChange={value => update("voice_keep_input", value)} />
             <Switch label={label("按住语音快捷键说话，松开后停止")} checked={config.voice_hold_to_talk} onChange={value => update("voice_hold_to_talk", value)} />
             <Switch label={label("多条词库匹配时自动输入第一条")} checked={config.voice_auto_copy_first} onChange={value => update("voice_auto_copy_first", value)} />
@@ -363,8 +373,8 @@ export function SettingsPage() {
             </details>
             <Switch label={label("过滤电脑播放声")} checked={config.voice_playback_filter} onChange={value => update("voice_playback_filter", value)} />
             <div className="grid gap-2 border-t border-slate-200 pt-4">
-              <Switch label={label("监听系统播放声音并显示识别字幕")} checked={config.system_audio_monitor} onChange={value => update("system_audio_monitor", value)} />
-              <Switch label={label("将系统声音字幕翻译成原始语言")} checked={config.system_audio_translate} onChange={value => update("system_audio_translate", value)} />
+              <Switch label={label("系统声音字幕")} checked={config.system_audio_monitor} onChange={value => update("system_audio_monitor", value)} />
+              <Switch label={label("字幕翻译为原始语言")} checked={config.system_audio_translate} onChange={value => update("system_audio_translate", value)} />
               <label className="grid gap-2 text-sm text-slate-700">{label("系统声音识别语言")}
                 <select className="field" value={config.system_audio_language} onChange={event => update("system_audio_language", event.target.value)}>
                   <option value="target">{label("跟随目标语言")}</option>
@@ -407,7 +417,7 @@ export function SettingsPage() {
               </>}
               {playbackError && <p role="status" className="text-xs text-rose-700">{playbackError}</p>}
               <div className="grid gap-3 border-t border-slate-200 pt-5">
-                <Switch label={label("自动向虚拟麦克风播放查询和语音结果")} checked={config.mic_tts_enabled} onChange={value => void changeMicTts(value)} />
+                <Switch label={label("虚拟麦克风自动发音")} checked={config.mic_tts_enabled} onChange={value => void changeMicTts(value)} />
                 <label className="grid gap-2">{label("虚拟麦克风的播放端")}
                   <select className="field" value={config.mic_output_device} onChange={event => update("mic_output_device", event.target.value)}>
                     <option value="">{label("未选择")}</option>
@@ -417,7 +427,6 @@ export function SettingsPage() {
                   </select>
                 </label>
                 <p className="text-xs text-slate-600">{label("请选虚拟音频设备的播放端（例如 CABLE Input），并在聊天软件中选择对应的录音端（例如 CABLE Output）。")}</p>
-                <p className="text-xs text-slate-600">{label("使用 WebView 声音时，自动麦克风发音会选择同名 Windows 声音或同语言本地模型。")}</p>
               </div>
             </div>
           </div>}

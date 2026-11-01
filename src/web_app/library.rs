@@ -29,25 +29,17 @@ pub(super) fn search_words(
             language_mismatch: false,
         });
     }
-    if let Some(language) = translation_language::same_language_pair(
+    let same_language = translation_language::same_language_pair(
         &config.source_language,
         &config.translation_language,
-    ) {
-        let valid = translation_language::accepts_same_language_text(query, language);
+    );
+    if let Some(language) = same_language
+        && !translation_language::accepts_same_language_text(query, language)
+    {
         return Ok(SearchPage {
-            hits: if valid && page == 0 {
-                vec![WebHit {
-                    key: query.to_owned(),
-                    value: String::new(),
-                    pronunciation: String::new(),
-                    library: String::new(),
-                    rank: "exact",
-                }]
-            } else {
-                Vec::new()
-            },
-            total: usize::from(valid),
-            language_mismatch: !valid,
+            hits: Vec::new(),
+            total: 0,
+            language_mismatch: true,
         });
     }
     let source = if config.source_language == "auto" {
@@ -67,6 +59,25 @@ pub(super) fn search_words(
         .index
         .search(query, &search.previous_query, &search.previous_hits);
     let total = hits.len();
+    if total == 0 && same_language.is_some() {
+        search.previous_query = query.to_owned();
+        search.previous_hits.clear();
+        return Ok(SearchPage {
+            hits: if page == 0 {
+                vec![WebHit {
+                    key: query.to_owned(),
+                    value: String::new(),
+                    pronunciation: String::new(),
+                    library: String::new(),
+                    rank: "exact",
+                }]
+            } else {
+                Vec::new()
+            },
+            total: 1,
+            language_mismatch: false,
+        });
+    }
     let start = page.saturating_mul(page_size.clamp(1, 100));
     let page_matches: Vec<_> = hits
         .iter()
