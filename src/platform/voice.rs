@@ -227,16 +227,22 @@ pub(crate) fn start_with_idle_timeout(
         owner_filter,
         playback_filter,
         input_device,
-        false,
-        Some(output_device),
+        None,
+        output_device,
         no_speech_timeout,
     )
+}
+
+pub(crate) enum Playback {
+    Device(String),
+    Application(String),
+    Tab(Receiver<Vec<i16>>),
 }
 
 pub(crate) fn start_playback(
     backend: &str,
     silence_seconds: f32,
-    playback_device: &str,
+    playback: Playback,
     language: &str,
 ) -> Result<VoiceSession> {
     start_with_source(
@@ -249,8 +255,8 @@ pub(crate) fn start_playback(
         false,
         false,
         "",
-        true,
-        Some(playback_device),
+        Some(playback),
+        "",
         Duration::from_secs(15),
     )
 }
@@ -265,10 +271,11 @@ fn start_with_source(
     owner_filter: bool,
     playback_filter: bool,
     input_device: &str,
-    system_playback: bool,
-    playback_device: Option<&str>,
+    playback: Option<Playback>,
+    output_device: &str,
     no_speech_timeout: Duration,
 ) -> Result<VoiceSession> {
+    let system_playback = playback.is_some();
     let engine = selected_engine(backend)?;
     let engine = match engine {
         RecognitionEngine::SenseVoice(executable, model, vad)
@@ -287,7 +294,7 @@ fn start_with_source(
     };
     let language = whisper_language(language).to_string();
     let strict_language = strict_language.map(str::to_owned);
-    let playback_device = playback_device.unwrap_or_default().to_owned();
+    let output_device = output_device.to_owned();
     let input_device = input_device.to_owned();
     let trace_name = match &engine {
         RecognitionEngine::SenseVoice(_, model, _) => model
@@ -336,13 +343,23 @@ fn start_with_source(
         } else {
             None
         };
-        let (segment_sender, segment_receiver) = mpsc::channel::<(u64, Vec<i16>)>();
+        // Only one early pass per continuous utterance. Skip queued previews
+        // when the final audio is ready or the recognizer is falling behind.
+        let preview_enabled = system_playback
+            && streaming.is_none()
+            && matches!(engine, RecognitionEngine::SenseVoice(..));
+        let (segment_sender, segment_receiver) = mpsc::channel::<(u64, Vec<i16>, bool)>();
+        let finished_audio = Arc::new(AtomicU64::new(0));
+        let completed = finished_audio.clone();
         let asr_sender = sender.clone();
         let asr_trace = worker_trace.clone();
         let asr_stop = Arc::clone(&worker_stop);
         let asr_discard = Arc::clone(&worker_discard);
         let transcriber = std::thread::spawn(move || {
-            for (utterance_id, mut samples) in segment_receiver {
+            for (utterance_id, mut samples, preview) in segment_receiver {
+                if preview && completed.load(Ordering::Acquire) >= utterance_id {
+                    continue;
+                }
                 if asr_discard.load(Ordering::Acquire) {
                     continue;
                 }
@@ -384,6 +401,14 @@ fn start_with_source(
                             Ok(text)
                         })
                         .map_err(|error| format!("{error:#}"));
+                if preview {
+                    if completed.load(Ordering::Acquire) < utterance_id
+                        && let Ok(text) = result
+                    {
+                        let _ = asr_sender.send(VoiceEvent::Partial(utterance_id, text));
+                    }
+                    continue;
+                }
                 asr_trace.record(
                     utterance_id,
                     "asr_completed",
@@ -404,9 +429,36 @@ fn start_with_source(
         });
         let recorder_stop = Arc::clone(&worker_stop);
         let recorder_trace = worker_trace.clone();
+        let packet_timeout =
+            Duration::from_millis(if matches!(&playback, Some(Playback::Tab(_))) {
+                150
+            } else {
+                50
+            });
         let recorder = std::thread::spawn(move || {
-            if system_playback {
-                voice_software_aec::record_playback(recorder_stop, audio_sender, &playback_device)
+            if let Some(playback) = playback {
+                match playback {
+                    Playback::Device(device) => {
+                        voice_software_aec::record_playback(recorder_stop, audio_sender, &device)
+                    }
+                    Playback::Application(path) => {
+                        voice_software_aec::record_application(recorder_stop, audio_sender, &path)
+                    }
+                    Playback::Tab(input) => {
+                        while !recorder_stop.load(Ordering::Acquire) {
+                            match input.recv_timeout(Duration::from_millis(100)) {
+                                Ok(samples) => {
+                                    if audio_sender.send(samples).is_err() {
+                                        break;
+                                    }
+                                }
+                                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                            }
+                        }
+                        Ok(())
+                    }
+                }
             } else if playback_filter {
                 voice_aec::record(
                     recorder_stop,
@@ -414,7 +466,7 @@ fn start_with_source(
                     keep_input,
                     recorder_trace,
                     &input_device,
-                    &playback_device,
+                    &output_device,
                 )
             } else {
                 record_microphone(
@@ -437,6 +489,7 @@ fn start_with_source(
         let mut heard_speech = false;
         let mut no_speech_timed_out = false;
         let mut utterance_id = 0;
+        let mut preview_at = None;
         let mut pending_short: Option<(CompletedSegment, Instant)> = None;
         let started_at = Instant::now();
         loop {
@@ -446,7 +499,19 @@ fn start_with_source(
                 worker_trace.record(0, "no_speech_timeout", None, "timeout");
                 break;
             }
-            match audio_receiver.recv_timeout(Duration::from_millis(50)) {
+            // Loopback can stop sending packets altogether when playback pauses.
+            let frame = match audio_receiver.recv_timeout(packet_timeout) {
+                Err(mpsc::RecvTimeoutError::Timeout)
+                    if system_playback && gate.active && !recorder.is_finished() =>
+                {
+                    Ok(vec![
+                        0;
+                        SAMPLE_RATE * packet_timeout.as_millis() as usize / 1000
+                    ])
+                }
+                other => other,
+            };
+            match frame {
                 Ok(chunk) => {
                     #[cfg(windows)]
                     let chunk = match &mut gain {
@@ -464,6 +529,8 @@ fn start_with_source(
                             worker_trace.record(utterance_id, "short_pause_merged", None, "ok");
                         } else {
                             utterance_id += 1;
+                            preview_at =
+                                preview_enabled.then_some(gate.segment.len() + SAMPLE_RATE * 2 / 5);
                             worker_trace.record(utterance_id, "speech_started", None, "ok");
                             let _ = sender.send(VoiceEvent::SpeechStarted(utterance_id));
                             if let Some(tx) = &streaming {
@@ -476,7 +543,15 @@ fn start_with_source(
                     {
                         let _ = tx.send(StreamCommand::Audio(utterance_id, chunk));
                     }
+                    if gate.active
+                        && gate.silent_samples == 0
+                        && preview_at.is_some_and(|n| gate.segment.len() >= n)
+                    {
+                        preview_at = None;
+                        let _ = segment_sender.send((utterance_id, gate.segment.clone(), true));
+                    }
                     if let Some(segment) = update.completed {
+                        finished_audio.store(utterance_id, Ordering::Release);
                         if let Some(tx) = &streaming {
                             let _ = tx.send(StreamCommand::End);
                         }
@@ -554,7 +629,7 @@ fn start_with_source(
                 "ok",
             );
             let _ = sender.send(VoiceEvent::Recognizing(utterance_id));
-            if segment_sender.send((utterance_id, segment)).is_err() {
+            if segment_sender.send((utterance_id, segment, false)).is_err() {
                 let _ = sender.send(VoiceEvent::Utterance(
                     utterance_id,
                     Err("语音识别线程已停止".to_string()),
@@ -599,7 +674,7 @@ fn submit_segment(
     utterance_id: u64,
     segment: CompletedSegment,
     sender: &Sender<VoiceEvent>,
-    segment_sender: &Sender<(u64, Vec<i16>)>,
+    segment_sender: &Sender<(u64, Vec<i16>, bool)>,
     trace: &VoiceTrace,
 ) {
     if segment.reason == "silence" {
@@ -619,7 +694,7 @@ fn submit_segment(
     );
     let _ = sender.send(VoiceEvent::Recognizing(utterance_id));
     if segment_sender
-        .send((utterance_id, segment.samples))
+        .send((utterance_id, segment.samples, false))
         .is_err()
     {
         let _ = sender.send(VoiceEvent::Utterance(
@@ -709,11 +784,10 @@ impl SpeechGate {
     /// have no full pause. Do not calibrate against that speech; submit bounded
     /// chunks so subtitles continue to appear during uninterrupted playback.
     pub(crate) fn new_playback(silence_seconds: f32) -> Self {
-        let mut gate = Self::new(silence_seconds, true);
+        let mut gate = Self::new(silence_seconds.min(0.2), true);
         gate.calibrated_frames = CALIBRATION_FRAMES;
-        // Temporary text stays visible while waiting for a pause. Bound
-        // continuous playback so final SenseVoice jobs remain manageable.
-        gate.max_segment_samples = SAMPLE_RATE * 5;
+        // Prefer a natural pause, with a hard limit for uninterrupted speech.
+        gate.max_segment_samples = SAMPLE_RATE * 5 / 2;
         gate.playback_start_threshold = Some(120.0);
         gate
     }
@@ -1496,7 +1570,13 @@ mod tests {
     #[test]
     #[ignore = "requires a Korean speech source currently playing on the default Windows output"]
     fn live_korean_playback_uses_hangul() {
-        let mut session = super::start_playback("sensevoice", 0.6, "", "ko").unwrap();
+        let mut session = super::start_playback(
+            "sensevoice",
+            0.6,
+            super::Playback::Device(String::new()),
+            "ko",
+        )
+        .unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
         let mut recognized = 0;
         let mut korean = 0;
@@ -1565,6 +1645,29 @@ mod tests {
     }
 
     #[test]
+    fn playback_finishes_after_two_hundred_ms_without_changing_mic() {
+        let mut gate = SpeechGate::new_playback(0.6);
+        let speech = vec![1200; SAMPLE_RATE / 10];
+        let silence = vec![0; SAMPLE_RATE / 10];
+        for _ in 0..6 {
+            gate.push(&speech);
+        }
+        assert!(gate.push(&silence).completed.is_none());
+        assert_eq!(
+            gate.push(&silence)
+                .completed
+                .unwrap()
+                .trailing_silence
+                .as_millis(),
+            200
+        );
+        assert_eq!(
+            SpeechGate::new(0.6, true).silence_threshold_samples,
+            SAMPLE_RATE * 6 / 10
+        );
+    }
+
+    #[test]
     fn playback_gate_starts_during_existing_audio_and_submits_without_a_pause() {
         let mut gate = SpeechGate::new_playback(0.6);
         let playback = vec![1_000_i16; SAMPLE_RATE / 10];
@@ -1579,7 +1682,7 @@ mod tests {
         }
         let completed = completed.expect("continuous playback should produce a subtitle segment");
         assert_eq!(completed.reason, "max_duration");
-        assert!(completed.samples.len() <= SAMPLE_RATE * 5 + playback.len());
+        assert!(completed.samples.len() <= SAMPLE_RATE * 5 / 2 + playback.len());
         assert!(!gate.push(&playback).started);
         assert!(gate.push(&playback).started);
     }
@@ -1588,7 +1691,13 @@ mod tests {
     #[test]
     #[ignore = "plays the checked-in voice sample and runs the installed SenseVoice model"]
     fn playback_sample_reaches_sensevoice() {
-        let mut session = super::start_playback("sensevoice", 0.6, "", "auto").unwrap();
+        let mut session = super::start_playback(
+            "sensevoice",
+            0.6,
+            super::Playback::Device(String::new()),
+            "auto",
+        )
+        .unwrap();
         std::thread::sleep(std::time::Duration::from_millis(300));
         let sample = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("assets/voice/test_samples/test-voice2.wav");

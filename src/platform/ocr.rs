@@ -5,7 +5,7 @@
 
 use anyhow::{Context, Result, bail};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct MonitorBounds {
     pub(crate) x: i32,
     pub(crate) y: i32,
@@ -38,6 +38,7 @@ pub(crate) struct RecognizedText {
 /// 框选开始前取得的屏幕快照；预览和识别共用同一份像素。
 pub(crate) struct CapturedScreen {
     pub(crate) monitor: MonitorBounds,
+    pub(crate) displays: Vec<MonitorBounds>,
     pub(crate) rgb: Vec<u8>,
 }
 
@@ -70,23 +71,50 @@ impl CapturedScreen {
     }
 }
 
+/// 主屏左上角为原点，左侧和上方的副屏坐标可以为负。
+fn desktop_bounds(displays: &[MonitorBounds]) -> Result<MonitorBounds> {
+    let x = displays.iter().map(|d| d.x).min().context("未找到显示器")?;
+    let y = displays.iter().map(|d| d.y).min().context("未找到显示器")?;
+    let right = displays
+        .iter()
+        .map(|d| i64::from(d.x) + i64::from(d.width))
+        .max()
+        .unwrap();
+    let bottom = displays
+        .iter()
+        .map(|d| i64::from(d.y) + i64::from(d.height))
+        .max()
+        .unwrap();
+    Ok(MonitorBounds {
+        x,
+        y,
+        width: (right - i64::from(x)).try_into()?,
+        height: (bottom - i64::from(y)).try_into()?,
+    })
+}
+
 #[cfg(target_os = "windows")]
-pub(crate) fn capture_monitor(monitor: MonitorBounds) -> Result<CapturedScreen> {
+pub(crate) fn capture_desktop(displays: Vec<MonitorBounds>) -> Result<CapturedScreen> {
+    let monitor = desktop_bounds(&displays)?;
     let rgb = capture_rgb(CaptureRegion {
         x: monitor.x,
         y: monitor.y,
         width: monitor.width,
         height: monitor.height,
     })?;
-    Ok(CapturedScreen { monitor, rgb })
+    Ok(CapturedScreen {
+        monitor,
+        displays,
+        rgb,
+    })
 }
 
 #[cfg(not(target_os = "windows"))]
-pub(crate) fn capture_monitor(_monitor: MonitorBounds) -> Result<CapturedScreen> {
+pub(crate) fn capture_desktop(_displays: Vec<MonitorBounds>) -> Result<CapturedScreen> {
     bail!("屏幕 OCR 目前仅支持 Windows")
 }
 
-/// 将覆盖层中的两个拖拽点映射到选中显示器的物理像素坐标。
+/// 将覆盖层中的两个拖拽点映射到整个虚拟桌面的物理像素坐标。
 pub(crate) fn selected_region(
     monitor: MonitorBounds,
     viewport: [f32; 2],
@@ -625,7 +653,7 @@ fn capture_rgb(region: CaptureRegion) -> Result<Vec<u8>> {
         .checked_mul(region.height as usize)
         .context("截图范围过大")?;
     if pixel_count > 40_000_000 {
-        bail!("截图区域过大，请框选更小的范围");
+        bail!("虚拟桌面过大，请降低显示分辨率");
     }
     let byte_count = pixel_count.checked_mul(4).context("截图范围过大")?;
 
@@ -723,6 +751,7 @@ mod tests {
                 width: 3,
                 height: 2,
             },
+            displays: vec![],
             rgb: (0..18).collect(),
         };
         assert_eq!(
@@ -765,6 +794,50 @@ mod tests {
                 height: 200
             })
         );
+    }
+
+    #[test]
+    fn scaled_selection_can_cross_displays_with_negative_origins() {
+        let desktop = super::desktop_bounds(&[
+            MonitorBounds {
+                x: -1920,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+            MonitorBounds {
+                x: 0,
+                y: 0,
+                width: 2560,
+                height: 1440,
+            },
+            MonitorBounds {
+                x: 0,
+                y: -1080,
+                width: 1920,
+                height: 1080,
+            },
+        ])
+        .unwrap();
+        assert_eq!(
+            desktop,
+            MonitorBounds {
+                x: -1920,
+                y: -1080,
+                width: 4480,
+                height: 2520
+            }
+        );
+        assert_eq!(
+            selected_region(desktop, [2240., 1260.], [1010., 640.], [910., 590.]),
+            Some(CaptureRegion {
+                x: -100,
+                y: 100,
+                width: 200,
+                height: 100
+            })
+        );
+        assert!(super::desktop_bounds(&[]).is_err());
     }
 
     #[test]

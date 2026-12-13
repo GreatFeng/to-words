@@ -15,11 +15,14 @@ function currentCaption() {
 }
 
 let previous = "";
+let lastSent = 0;
 setInterval(() => {
   const caption = currentCaption();
   if (!caption.playing) return;
   const encoded = JSON.stringify(caption);
-  if (encoded === previous && !caption.has_track) return;
+  const now = performance.now();
+  if (encoded === previous && (!caption.has_track || now - lastSent < 1000)) return;
+  lastSent = now;
   previous = encoded;
   chrome.runtime.sendMessage({ type: "caption", caption }).catch(() => {});
-}, 600);
+}, 120);

@@ -17,6 +17,8 @@ export type SearchHit = {
 };
 export type SearchPage = { hits: SearchHit[]; total: number; language_mismatch: boolean };
 
+export type AudioSource = { kind: "system" | "tab" | "prefer_captions" } | { kind: "application"; path: string };
+
 export type UiConfig = {
   input: { background_color: string; opacity: number; width: number; height: number; font_size: number; corner_radius: number };
   results: { background_color: string; opacity: number; min_width: number; max_width: number; min_row_height: number; max_height: number; font_size: number; corner_radius: number; max_visible_results: number };
@@ -24,6 +26,7 @@ export type UiConfig = {
   gap: number;
   continuous_input: boolean;
   ai_translation: boolean;
+  translation_provider: "deepseek";
   ai_auto_save: boolean;
   selected_text_context_menu: boolean;
   ai_politeness: "informal" | "conversational" | "formal";
@@ -39,6 +42,7 @@ export type UiConfig = {
   system_audio_monitor: boolean;
   system_audio_translate: boolean;
   system_audio_device: string;
+  system_audio_source: AudioSource;
   system_audio_language: string;
   subtitle_font_size: number;
   subtitle_bounds: SubtitleBounds | null;
@@ -75,7 +79,7 @@ export type MicrophoneTestResult = {
 };
 export type OcrLine = { text: string; x: number; y: number; width: number; height: number };
 export type OcrResult = { original: string; translation: string; lines: OcrLine[]; translations: string[]; status: string; show_original: boolean };
-export type OcrSnapshot = { image: string; generation: number };
+export type OcrSnapshot = { image: string; generation: number; desktop: OcrRectangle; displays: OcrRectangle[] };
 export type OcrRectangle = { x: number; y: number; width: number; height: number };
 
 export const api = {
@@ -114,6 +118,7 @@ export const api = {
   confirmOcr: () => invoke<void>("confirm_ocr"),
   cancelOcr: () => invoke<void>("cancel_ocr"),
   voiceDisplay: () => invoke<{ original: string; result: string; status: string }>("get_voice_display"),
+  audioApplications: () => invoke<string[]>("audio_applications"),
   systemAudioDisplay: () => invoke<{ original: string; result: string; status: string }>("get_system_audio_display"),
   saveSubtitleBounds: (bounds: SubtitleBounds) => invoke<void>("save_subtitle_bounds", { bounds }),
   toggleVoice: () => invoke<void>("toggle_voice"),

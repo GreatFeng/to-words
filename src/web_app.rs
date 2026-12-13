@@ -965,6 +965,7 @@ pub(crate) fn run() -> anyhow::Result<()> {
             cancel_ocr,
             get_voice_display,
             get_system_audio_display,
+            audio_applications,
             save_subtitle_bounds,
             get_narrator_voice,
             list_local_tts_voices,

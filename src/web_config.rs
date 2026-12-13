@@ -20,6 +20,7 @@ pub(crate) struct UiConfig {
     pub(crate) gap: f32,
     pub(crate) continuous_input: bool,
     pub(crate) ai_translation: bool,
+    pub(crate) translation_provider: TranslationProvider,
     pub(crate) ai_auto_save: bool,
     pub(crate) selected_text_context_menu: bool,
     #[serde(alias = "ai_polite_mode", alias = "ai_korean_honorific")]
@@ -36,6 +37,7 @@ pub(crate) struct UiConfig {
     pub(crate) system_audio_monitor: bool,
     pub(crate) system_audio_translate: bool,
     pub(crate) system_audio_device: String,
+    pub(crate) system_audio_source: AudioSource,
     pub(crate) system_audio_language: String,
     pub(crate) subtitle_font_size: f32,
     pub(crate) subtitle_bounds: Option<SubtitleBounds>,
@@ -64,6 +66,7 @@ impl Default for UiConfig {
             gap: 4.0,
             continuous_input: false,
             ai_translation: false,
+            translation_provider: TranslationProvider::default(),
             ai_auto_save: true,
             selected_text_context_menu: false,
             ai_politeness: PolitenessLevel::Informal,
@@ -79,6 +82,7 @@ impl Default for UiConfig {
             system_audio_monitor: false,
             system_audio_translate: false,
             system_audio_device: String::new(),
+            system_audio_source: AudioSource::System,
             system_audio_language: "auto".into(),
             subtitle_font_size: 20.0,
             subtitle_bounds: None,
@@ -98,6 +102,26 @@ impl Default for UiConfig {
             selected_opacity: 0.72,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum TranslationProvider {
+    #[default]
+    DeepSeek,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum AudioSource {
+    #[default]
+    System,
+    // Store the executable path, never a PID that Windows can reuse.
+    Application {
+        path: String,
+    },
+    Tab,
+    PreferCaptions,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -379,11 +403,33 @@ mod tests {
     }
 
     #[test]
+    fn translation_provider_defaults_to_deepseek_and_round_trips() {
+        let config: UiConfig = serde_json::from_str("{}").unwrap();
+        let saved = serde_json::to_value(config).unwrap();
+        assert_eq!(saved["translation_provider"], "deepseek");
+        assert_eq!(
+            serde_json::from_value::<UiConfig>(saved)
+                .unwrap()
+                .translation_provider,
+            super::TranslationProvider::DeepSeek
+        );
+    }
+
+    #[test]
     fn system_audio_monitor_is_opt_in_for_existing_settings() {
         let old: UiConfig = serde_json::from_str("{}").unwrap();
         assert!(!old.system_audio_monitor);
         assert!(!old.system_audio_translate);
         assert!(old.system_audio_device.is_empty());
+        assert_eq!(old.system_audio_source, super::AudioSource::System);
+        let app = super::AudioSource::Application {
+            path: "C:/Apps/Player.exe".into(),
+        };
+        let json = serde_json::to_string(&app).unwrap();
+        assert_eq!(
+            serde_json::from_str::<super::AudioSource>(&json).unwrap(),
+            app
+        );
         assert_eq!(old.system_audio_language, "auto");
         assert_eq!(old.subtitle_font_size, 20.0);
         let enabled: UiConfig = serde_json::from_str(

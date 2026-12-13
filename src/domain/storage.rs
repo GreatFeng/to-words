@@ -451,6 +451,18 @@ fn save_words_on(connection: &mut Connection, library: &str, words: &[StoredWord
     Ok(())
 }
 
+/// Subtitle lookups must not wait on migrations or a concurrent library edit.
+pub(crate) fn subtitle_match(library: &str, text: &str) -> Option<String> {
+    let db =
+        Connection::open_with_flags(database_path(), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .ok()?;
+    db.busy_timeout(Duration::from_millis(10)).ok()?;
+    db.query_row(
+        "SELECT value_text FROM word_entries WHERE library_name=?1 AND key_text=?2 AND quality_status='active'",
+        params![library, text], |row| row.get::<_, String>(0)
+    ).ok().filter(|value| !value.trim().is_empty())
+}
+
 pub(crate) fn get_word(library: &str, key: &str) -> Result<Option<StoredWord>> {
     let connection = open()?;
     connection

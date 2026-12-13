@@ -67,7 +67,7 @@ export function SystemAudioPage() {
     <div className="absolute right-2 top-1 text-xs text-white/70 opacity-0 transition-opacity group-hover:opacity-100" aria-hidden="true">⋮⋮</div>
     {subtitle.original && <p className="max-h-[45%] max-w-full overflow-hidden break-words font-semibold" style={{ fontSize, lineHeight: 1.3 }}>{subtitle.original}</p>}
     {subtitle.result && <p className="mt-1 max-h-[45%] max-w-full overflow-hidden break-words font-bold" style={{ fontSize: fontSize + 3, lineHeight: 1.3 }}>{subtitle.result}</p>}
-    {subtitle.status && <p className="mt-1 max-w-full truncate px-3 text-xs">{subtitle.status}</p>}
+    {subtitle.status && <p className="mt-1 max-w-full truncate px-3 text-xs">{t(subtitle.status, language)}</p>}
     <button type="button" onMouseDown={resize} title={t("拖动调整字幕区域大小", language)} aria-label={t("调整字幕区域大小", language)}
       className="absolute bottom-0 right-0 flex h-6 w-6 cursor-nwse-resize items-end justify-end p-1 text-white/70 opacity-0 transition-opacity group-hover:opacity-100">
       <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true"><path d="M5 12h7V5M9 12l3-3" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" /></svg>

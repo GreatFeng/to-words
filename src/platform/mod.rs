@@ -4,6 +4,8 @@
 //! 放在这一层，避免平台相关代码扩散到界面和领域模块。
 
 #[cfg(windows)]
+pub(crate) mod audio_apps;
+#[cfg(windows)]
 pub(crate) mod caret_position;
 pub(crate) mod credentials;
 pub(crate) mod extra_mouse_buttons;

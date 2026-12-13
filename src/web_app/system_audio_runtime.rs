@@ -1,13 +1,248 @@
 //! System playback recognition and optional subtitle translation.
 
 use super::*;
+use crate::web_config::AudioSource;
 
-struct SubtitleTranslation {
-    generation: u64,
-    utterance_id: u64,
+#[tauri::command]
+pub(super) async fn audio_applications() -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(crate::platform::audio_apps::list)
+        .await
+        .map_err(error)?
+        .map_err(error)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SubtitleSource {
+    Device(String),
+    Application(String),
+    Tab(u64),
+    Track,
+    Waiting(&'static str),
+}
+
+fn subtitle_source(config: &UiConfig, track_active: bool, tab: Option<u64>) -> SubtitleSource {
+    match &config.system_audio_source {
+        AudioSource::Application { path } if path.is_empty() => {
+            SubtitleSource::Waiting("请先选择要识别的程序")
+        }
+        AudioSource::Application { path } => SubtitleSource::Application(path.clone()),
+        AudioSource::Tab => tab
+            .map(SubtitleSource::Tab)
+            .unwrap_or(SubtitleSource::Waiting(
+                "请在目标标签页点击 to_words 扩展图标",
+            )),
+        AudioSource::PreferCaptions if track_active => SubtitleSource::Track,
+        AudioSource::System | AudioSource::PreferCaptions => {
+            SubtitleSource::Device(config.system_audio_device.clone())
+        }
+    }
+}
+
+// Each new visible caption invalidates stale network work. Bound the number
+// of requests even when the connection stalls during continuous playback.
+struct TranslationJob {
+    seq: u64,
     original: String,
     target: String,
+    source: Option<String>,
+    style: ai::PolitenessLevel,
+}
+
+struct TranslationUpdate {
+    seq: u64,
     result: Result<String, String>,
+    complete: bool,
+    skip_review: bool,
+}
+
+struct LiveTranslation {
+    seq: Arc<AtomicU64>,
+    jobs: mpsc::SyncSender<TranslationJob>,
+    updates: Receiver<TranslationUpdate>,
+    original: String,
+    provisional: bool,
+    text: String,
+    complete: bool,
+    skip_review: bool,
+}
+
+fn subtitle_target(config: &UiConfig) -> &str {
+    if config.source_language == "auto" {
+        "cn"
+    } else {
+        &config.source_language
+    }
+}
+
+impl LiveTranslation {
+    fn new() -> Self {
+        let seq = Arc::new(AtomicU64::new(0));
+        let (jobs, queue) = mpsc::sync_channel::<TranslationJob>(4);
+        let queue = Arc::new(Mutex::new(queue));
+        let (tx, updates) = mpsc::channel();
+        for _ in 0..3 {
+            let (queue, tx, latest) = (queue.clone(), tx.clone(), seq.clone());
+            std::thread::spawn(move || {
+                loop {
+                    let job = { queue.lock().unwrap().recv() };
+                    let Ok(job) = job else { break };
+                    let current = || latest.load(Ordering::Acquire) == job.seq;
+                    if !current() {
+                        continue;
+                    }
+                    if let Some(source) = &job.source
+                        && let Some(text) = storage::subtitle_match(
+                            &library_name(&job.target, source),
+                            &job.original,
+                        )
+                    {
+                        let _ = tx.send(TranslationUpdate {
+                            seq: job.seq,
+                            result: Ok(text),
+                            complete: true,
+                            skip_review: true,
+                        });
+                        continue;
+                    }
+                    if !current() {
+                        continue;
+                    }
+                    let result = match credentials::load_key() {
+                        Ok(Some(key)) if !key.trim().is_empty() && current() => {
+                            let mut last = None;
+                            ai::translate_subtitle_text(
+                                &job.original,
+                                &job.target,
+                                &key,
+                                job.style,
+                                |text| {
+                                    if !current() {
+                                        return false;
+                                    }
+                                    if last.is_none_or(|time: Instant| {
+                                        time.elapsed() >= Duration::from_millis(40)
+                                    }) {
+                                        last = Some(Instant::now());
+                                        return tx
+                                            .send(TranslationUpdate {
+                                                seq: job.seq,
+                                                result: Ok(text.into()),
+                                                complete: false,
+                                                skip_review: false,
+                                            })
+                                            .is_ok();
+                                    }
+                                    true
+                                },
+                            )
+                            .map_err(error)
+                        }
+                        _ => Err("请先设置 DeepSeek API Key".into()),
+                    };
+                    if current() {
+                        let _ = tx.send(TranslationUpdate {
+                            seq: job.seq,
+                            result,
+                            complete: true,
+                            skip_review: false,
+                        });
+                    }
+                }
+            });
+        }
+        Self {
+            seq,
+            jobs,
+            updates,
+            original: String::new(),
+            provisional: false,
+            text: String::new(),
+            complete: false,
+            skip_review: false,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.seq.fetch_add(1, Ordering::AcqRel);
+        self.original.clear();
+        self.text.clear();
+        self.complete = false;
+        self.skip_review = false;
+        self.provisional = false;
+    }
+
+    fn start(
+        &mut self,
+        config: &UiConfig,
+        original: &str,
+        provisional: bool,
+        track: bool,
+    ) -> VoiceDisplay {
+        let target = subtitle_target(config);
+        let mut display = VoiceDisplay {
+            original: original.into(),
+            ..Default::default()
+        };
+        // Reuse the preview request if final recognition confirms its exact text.
+        if self.original == original && (!self.complete || !self.text.is_empty()) {
+            self.provisional = provisional;
+            display.result = self.text.clone();
+            return display;
+        }
+        self.clear();
+        if !config.system_audio_translate {
+            return display;
+        }
+        let detected = translation_language::detect_source_language(original);
+        let configured = recognition_language(config);
+        if (!track && configured == target) || detected == Some(target) {
+            return display;
+        }
+        self.original = original.into();
+        self.provisional = provisional;
+        let source = detected.or_else(|| (!track && configured != "auto").then_some(configured));
+        let job = TranslationJob {
+            seq: self.seq.load(Ordering::Acquire),
+            original: original.into(),
+            target: target.into(),
+            source: source.map(str::to_owned),
+            style: config.ai_politeness,
+        };
+        if self.jobs.try_send(job).is_err() {
+            self.complete = true;
+            if !provisional {
+                display.status = "翻译繁忙，请稍候".into();
+            }
+        }
+        display
+    }
+
+    fn poll(&mut self) -> Option<VoiceDisplay> {
+        let mut display = None;
+        for update in self.updates.try_iter() {
+            if update.seq != self.seq.load(Ordering::Acquire) {
+                continue;
+            }
+            self.complete = update.complete;
+            self.skip_review = update.skip_review;
+            let mut status = String::new();
+            match update.result {
+                Ok(text) => self.text = text,
+                Err(reason) => {
+                    self.text.clear();
+                    if !self.provisional {
+                        status = format!("字幕翻译失败：{reason}");
+                    }
+                }
+            }
+            display = Some(VoiceDisplay {
+                original: self.original.clone(),
+                result: self.text.clone(),
+                status,
+            });
+        }
+        display
+    }
 }
 
 /// Subtitle translations use the same cache and AI review as microphone speech.
@@ -213,18 +448,17 @@ pub(super) fn start_system_audio_worker(app: AppHandle) {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64;
-        let (translation_tx, translation_rx) = mpsc::channel::<SubtitleTranslation>();
+        let mut translation = LiveTranslation::new();
+        let mut translation_options = None;
+        let mut preview_id = 0;
         let mut session: Option<VoiceSession> = None;
-        let mut active_settings: Option<(String, u32, String, String)> = None;
+        let mut active_settings = None;
         let mut generation = 0_u64;
         let mut latest_utterance = 0_u64;
         let mut latest_final_id = 0_u64;
         let mut latest_partial_id = 0_u64;
-        let mut caption_seq = 0_u64;
-        let mut latest_visible_seq = 0_u64;
         let mut browser_was_active = false;
         let mut last_browser_text = String::new();
-        let mut pending_browser_translation: Option<(String, u64, Instant)> = None;
         let mut empty_utterances = 0_u32;
         let mut hide_at: Option<Instant> = None;
         let mut retry_at = Instant::now();
@@ -237,22 +471,41 @@ pub(super) fn start_system_audio_worker(app: AppHandle) {
                 Ok(config) => config.clone(),
                 Err(_) => break,
             };
-            let (track_active, browser_text) = app
+            let (track_active, browser_text, tab) = app
                 .state::<WebState>()
                 .browser_caption
                 .lock()
-                .map(|caption| (caption.active(), caption.text.clone()))
+                .map(|mut caption| {
+                    let tab = caption.poll_tab(
+                        config.system_audio_monitor
+                            && config.system_audio_source == AudioSource::Tab,
+                    );
+                    (caption.active(), caption.text.clone(), tab)
+                })
                 .unwrap_or_default();
-            let browser_active = config.system_audio_monitor && track_active;
+            let options = (
+                config.system_audio_translate,
+                config.ai_politeness,
+                config.source_language.clone(),
+            );
+            if translation_options.as_ref() != Some(&options) {
+                translation.clear();
+                last_browser_text.clear();
+                recent_text = None;
+                translation_options = Some(options);
+            }
+            let source = subtitle_source(&config, track_active, tab);
+            let browser_active = config.system_audio_monitor && source == SubtitleSource::Track;
             let settings = (
                 config.voice_backend.clone(),
                 config.voice_silence_seconds.to_bits(),
-                config.system_audio_device.clone(),
+                source.clone(),
                 recognition_language(&config).to_owned(),
             );
             if !config.system_audio_monitor {
                 if was_enabled {
                     generation = generation.wrapping_add(1);
+                    translation.clear();
                     previous_cached_subtitle = None;
                     // The shortcut also turns both switches off. Show that
                     // transition so it cannot be mistaken for a failed hotkey.
@@ -266,51 +519,86 @@ pub(super) fn start_system_audio_worker(app: AppHandle) {
                     hide_at = Some(Instant::now() + Duration::from_secs(2));
                     awaiting_audio_since = None;
                 }
-                if let Some(active) = &mut session {
-                    if !active.stopping {
-                        active.stop();
-                    }
+                if let Some(mut active) = session.take() {
+                    active.cancel_for_handoff();
                 }
+                active_settings = None;
                 was_enabled = false;
             } else {
-                if browser_active {
-                    if let Some(active) = &mut session
-                        && !active.stopping
-                    {
-                        active.stop();
-                    }
-                }
                 if active_settings.as_ref() != Some(&settings) {
-                    previous_cached_subtitle = None;
-                    if let Some(active) = &mut session {
-                        if !active.stopping {
-                            active.stop();
-                        }
+                    // Drop the old receiver and invalidate in-flight translations before
+                    // starting the next source, even when it is not available yet.
+                    generation = generation.wrapping_add(1);
+                    translation.clear();
+                    if let Some(mut active) = session.take() {
+                        active.cancel_for_handoff();
                     }
+                    previous_cached_subtitle = None;
+                    recent_text = None;
+                    awaiting_audio_since = None;
+                    retry_at = Instant::now();
                     active_settings = Some(settings);
+                    if let SubtitleSource::Waiting(status) = &source {
+                        show_subtitle(
+                            &app,
+                            VoiceDisplay {
+                                status: (*status).into(),
+                                ..Default::default()
+                            },
+                        );
+                        hide_at = Some(Instant::now() + Duration::from_secs(4));
+                    }
                 }
                 was_enabled = true;
-                if !browser_active && session.is_none() && Instant::now() >= retry_at {
+                if !matches!(source, SubtitleSource::Waiting(_) | SubtitleSource::Track)
+                    && session.is_none()
+                    && Instant::now() >= retry_at
+                {
+                    let playback = match &source {
+                        SubtitleSource::Device(id) => voice::Playback::Device(id.clone()),
+                        SubtitleSource::Application(path) => {
+                            voice::Playback::Application(path.clone())
+                        }
+                        SubtitleSource::Tab(id) => {
+                            let Some(input) = app
+                                .state::<WebState>()
+                                .browser_caption
+                                .lock()
+                                .ok()
+                                .and_then(|mut state| state.subscribe(*id))
+                            else {
+                                continue;
+                            };
+                            voice::Playback::Tab(input)
+                        }
+                        SubtitleSource::Track | SubtitleSource::Waiting(_) => unreachable!(),
+                    };
                     match voice::start_playback(
                         &config.voice_backend,
                         config.voice_silence_seconds,
-                        &config.system_audio_device,
+                        playback,
                         recognition_language(&config),
                     ) {
                         Ok(started) => {
                             generation = generation.wrapping_add(1);
+                            translation.clear();
                             previous_cached_subtitle = None;
                             latest_utterance = 0;
                             latest_final_id = 0;
                             latest_partial_id = 0;
-                            latest_visible_seq = 0;
+                            preview_id = 0;
                             empty_utterances = 0;
                             session = Some(started);
                             awaiting_audio_since = Some(Instant::now());
                             show_subtitle(
                                 &app,
                                 VoiceDisplay {
-                                    status: "正在监听系统播放声音…".into(),
+                                    status: match source {
+                                        SubtitleSource::Application(_) => "正在监听指定程序的声音…",
+                                        SubtitleSource::Tab(_) => "正在监听指定标签页的声音…",
+                                        _ => "正在监听系统播放声音…",
+                                    }
+                                    .into(),
                                     ..Default::default()
                                 },
                             );
@@ -335,86 +623,16 @@ pub(super) fn start_system_audio_worker(app: AppHandle) {
 
             if browser_active != browser_was_active {
                 generation = generation.wrapping_add(1);
+                translation.clear();
                 previous_cached_subtitle = None;
-                latest_visible_seq = 0;
                 last_browser_text.clear();
-                pending_browser_translation = None;
                 browser_was_active = browser_active;
             }
             if browser_active && !browser_text.is_empty() && browser_text != last_browser_text {
                 last_browser_text = browser_text.clone();
-                caption_seq = caption_seq.wrapping_add(1);
-                latest_visible_seq = caption_seq;
-                show_subtitle(
-                    &app,
-                    VoiceDisplay {
-                        original: browser_text.clone(),
-                        ..Default::default()
-                    },
-                );
+                let display = translation.start(&config, &browser_text, false, true);
+                show_subtitle(&app, display);
                 hide_at = Some(Instant::now() + Duration::from_secs(5));
-                pending_browser_translation =
-                    Some((browser_text.clone(), latest_visible_seq, Instant::now()));
-            }
-            if browser_active && !browser_text.is_empty() {
-                hide_at = Some(Instant::now() + Duration::from_secs(5));
-            } else if browser_active && browser_text.is_empty() && !last_browser_text.is_empty() {
-                last_browser_text.clear();
-                caption_seq = caption_seq.wrapping_add(1);
-                latest_visible_seq = caption_seq;
-                pending_browser_translation = None;
-                hide_subtitle(&app);
-                hide_at = None;
-            }
-            if !config.system_audio_translate {
-                pending_browser_translation = None;
-            }
-            if pending_browser_translation
-                .as_ref()
-                .is_some_and(|(_, _, since)| since.elapsed() >= Duration::from_millis(350))
-            {
-                let (original, id, _) = pending_browser_translation.take().unwrap();
-                let target = if config.source_language == "auto" {
-                    "cn".to_owned()
-                } else {
-                    config.source_language.clone()
-                };
-                if browser_active
-                    && browser_text == original
-                    && translation_language::detect_source_language(&original)
-                        != Some(target.as_str())
-                {
-                    match credentials::load_key() {
-                        Ok(Some(key)) if !key.trim().is_empty() => {
-                            let sender = translation_tx.clone();
-                            let politeness = config.ai_politeness;
-                            let request_generation = generation;
-                            std::thread::spawn(move || {
-                                let result = ai::translate_subtitle_text(
-                                    &original, &target, &key, politeness,
-                                )
-                                .map_err(error);
-                                let _ = sender.send(SubtitleTranslation {
-                                    generation: request_generation,
-                                    utterance_id: id,
-                                    original,
-                                    target,
-                                    result,
-                                });
-                            });
-                        }
-                        _ => {
-                            show_subtitle(
-                                &app,
-                                VoiceDisplay {
-                                    original,
-                                    status: "请先设置 DeepSeek API Key".into(),
-                                    ..Default::default()
-                                },
-                            );
-                        }
-                    }
-                }
             }
 
             let events = session
@@ -430,14 +648,32 @@ pub(super) fn start_system_audio_worker(app: AppHandle) {
                     {
                         let original = text.trim().to_owned();
                         if !original.is_empty() && !voice_word_cache::is_obviously_bad(&original) {
+                            // A new preview must not interrupt a confirmed translation.
+                            if id == preview_id
+                                || (!translation.provisional
+                                    && !translation.complete
+                                    && !translation.original.is_empty())
+                            {
+                                continue;
+                            }
                             latest_partial_id = id;
-                            show_subtitle(
-                                &app,
+                            // Limit speculative translation to one meaningful prefix per utterance.
+                            let display = if config.system_audio_translate
+                                && original.chars().filter(|c| c.is_alphanumeric()).count() >= 2
+                            {
+                                let display = translation.start(&config, &original, true, false);
+                                if !translation.original.is_empty() {
+                                    preview_id = id;
+                                }
+                                display
+                            } else {
+                                translation.clear();
                                 VoiceDisplay {
                                     original,
                                     ..Default::default()
-                                },
-                            );
+                                }
+                            };
+                            show_subtitle(&app, display);
                             hide_at = Some(Instant::now() + Duration::from_secs(5));
                         }
                     }
@@ -477,11 +713,12 @@ pub(super) fn start_system_audio_worker(app: AppHandle) {
                     }
                     VoiceEvent::Utterance(id, Ok(text)) if config.system_audio_monitor => {
                         latest_final_id = id;
-                        if browser_active {
+                        if browser_active || id < latest_partial_id {
                             continue;
                         }
                         let original = text.trim().to_owned();
                         if original.is_empty() || voice_word_cache::is_obviously_bad(&original) {
+                            translation.clear();
                             empty_utterances = empty_utterances.saturating_add(1);
                             if let Some(active) = &session {
                                 active
@@ -506,33 +743,14 @@ pub(super) fn start_system_audio_worker(app: AppHandle) {
                         empty_utterances = 0;
                         if recent_text.as_ref().is_some_and(|(last, when)| {
                             last == &original && when.elapsed() < Duration::from_secs(2)
-                        }) {
-                            if let Some(active) = &session {
-                                active.trace.record(id, "subtitle_text", None, "duplicate");
-                            }
-                            if latest_partial_id == id {
-                                show_subtitle(
-                                    &app,
-                                    VoiceDisplay {
-                                        original,
-                                        ..Default::default()
-                                    },
-                                );
-                                hide_at = Some(Instant::now() + Duration::from_secs(5));
-                            }
+                        }) && latest_partial_id != id
+                        {
                             continue;
                         }
                         latest_utterance = id;
-                        caption_seq = caption_seq.wrapping_add(1);
-                        latest_visible_seq = caption_seq;
                         recent_text = Some((original.clone(), Instant::now()));
-                        let displayed = show_subtitle(
-                            &app,
-                            VoiceDisplay {
-                                original: original.clone(),
-                                ..Default::default()
-                            },
-                        );
+                        let display = translation.start(&config, &original, false, false);
+                        let displayed = show_subtitle(&app, display);
                         if let Some(active) = &session {
                             active.trace.record(
                                 id,
@@ -542,57 +760,12 @@ pub(super) fn start_system_audio_worker(app: AppHandle) {
                             );
                         }
                         hide_at = Some(Instant::now() + Duration::from_secs(5));
-                        if !config.system_audio_translate {
-                            continue;
-                        }
-                        let target = if config.source_language == "auto" {
-                            "cn".to_owned()
-                        } else {
-                            config.source_language.clone()
-                        };
-                        if recognition_language(&config) == target
-                            || translation_language::detect_source_language(&original)
-                                == Some(target.as_str())
-                        {
-                            continue;
-                        }
-                        let key = match credentials::load_key() {
-                            Ok(Some(key)) if !key.trim().is_empty() => key,
-                            _ => {
-                                show_subtitle(
-                                    &app,
-                                    VoiceDisplay {
-                                        original,
-                                        result: String::new(),
-                                        status: "请先设置 DeepSeek API Key".into(),
-                                    },
-                                );
-                                continue;
-                            }
-                        };
-                        let sender = translation_tx.clone();
-                        let politeness = config.ai_politeness;
-                        let request_generation = generation;
-                        let request_id = latest_visible_seq;
-                        // Keep the recognized text visible until the network result arrives.
-                        hide_at = Some(Instant::now() + Duration::from_secs(35));
-                        std::thread::spawn(move || {
-                            let result =
-                                ai::translate_subtitle_text(&original, &target, &key, politeness)
-                                    .map_err(error);
-                            let _ = sender.send(SubtitleTranslation {
-                                generation: request_generation,
-                                utterance_id: request_id,
-                                original,
-                                target,
-                                result,
-                            });
-                        });
                     }
-                    VoiceEvent::Utterance(_, Err(reason)) if config.system_audio_monitor => {
-                        if browser_active {
+                    VoiceEvent::Utterance(id, Err(reason)) if config.system_audio_monitor => {
+                        if browser_active || id < latest_partial_id {
                             continue;
                         }
+                        translation.clear();
                         eprintln!("系统声音识别失败：{reason}");
                         show_subtitle(
                             &app,
@@ -635,34 +808,57 @@ pub(super) fn start_system_audio_worker(app: AppHandle) {
                 show_subtitle(
                     &app,
                     VoiceDisplay {
-                        status: "未检测到播放声音，请在设置中选择视频使用的播放设备".into(),
+                        status: match source {
+                            SubtitleSource::Application(_) => {
+                                "未检测到指定程序的声音，请确认程序正在播放"
+                            }
+                            SubtitleSource::Tab(_) => {
+                                "未检测到指定标签页的声音，请确认页面正在播放"
+                            }
+                            _ => "未检测到播放声音，请在设置中选择视频使用的播放设备",
+                        }
+                        .into(),
                         ..Default::default()
                     },
                 );
                 hide_at = Some(Instant::now() + Duration::from_secs(6));
             }
-            for translated in translation_rx.try_iter() {
-                if !config.system_audio_monitor
-                    || !config.system_audio_translate
-                    || translated.generation != generation
-                    || translated.utterance_id != latest_visible_seq
-                    || translated.target
-                        != if config.source_language == "auto" {
-                            "cn"
-                        } else {
-                            &config.source_language
-                        }
+            let awaiting_first = translation.text.is_empty();
+            if let Some(display) = translation.poll() {
+                if awaiting_first
+                    && !display.result.is_empty()
+                    && let Some(active) = &session
                 {
-                    continue;
+                    let id = if translation.provisional {
+                        latest_partial_id
+                    } else {
+                        latest_utterance
+                    };
+                    active.trace.record(
+                        id,
+                        "subtitle_first_translation",
+                        None,
+                        if translation.skip_review {
+                            "dictionary"
+                        } else {
+                            "api"
+                        },
+                    );
                 }
-                let (result, status) = match translated.result {
-                    Ok(text) => (text, String::new()),
-                    Err(reason) => (String::new(), format!("字幕翻译失败：{reason}")),
-                };
+                show_subtitle(&app, display);
+                hide_at = Some(Instant::now() + Duration::from_secs(6));
+            }
+            // Only completed translations of confirmed speech may enter review.
+            if translation.complete
+                && !translation.provisional
+                && !translation.skip_review
+                && !translation.text.is_empty()
+            {
+                translation.skip_review = true;
                 if let Some(request) = subtitle_cache_request(
                     &config,
-                    &translated.original,
-                    &result,
+                    &translation.original,
+                    &translation.text,
                     session_seed.wrapping_add(generation),
                     previous_cached_subtitle.clone(),
                 ) && let Some(sender) = app
@@ -673,23 +869,21 @@ pub(super) fn start_system_audio_worker(app: AppHandle) {
                     .and_then(|value| value.clone())
                     && sender.send(CacheCommand::Candidate(request)).is_ok()
                 {
-                    previous_cached_subtitle = Some(translated.original.clone());
+                    previous_cached_subtitle = Some(translation.original.clone());
                 }
-                show_subtitle(
-                    &app,
-                    VoiceDisplay {
-                        original: translated.original,
-                        result,
-                        status,
-                    },
-                );
-                hide_at = Some(Instant::now() + Duration::from_secs(6));
+            }
+            if browser_active && !browser_text.is_empty() {
+                hide_at = Some(Instant::now() + Duration::from_secs(5));
             }
             if hide_at.is_some_and(|deadline| Instant::now() >= deadline) {
                 hide_subtitle(&app);
                 hide_at = None;
             }
-            std::thread::sleep(Duration::from_millis(80));
+            std::thread::sleep(Duration::from_millis(if config.system_audio_monitor {
+                16
+            } else {
+                80
+            }));
         }
     });
 }
@@ -698,6 +892,94 @@ pub(super) fn start_system_audio_worker(app: AppHandle) {
 mod tests {
     use super::{UiConfig, recognition_language, subtitle_cache_request};
     use crate::ai::TranslationDirection;
+
+    #[test]
+    fn matching_final_promotes_preview_and_ignores_late_tokens() {
+        use super::*;
+        let (jobs, queue) = mpsc::sync_channel(1);
+        let (tx, updates) = mpsc::channel();
+        let mut live = LiveTranslation {
+            seq: Arc::new(AtomicU64::new(0)),
+            jobs,
+            updates,
+            original: String::new(),
+            provisional: false,
+            text: String::new(),
+            complete: false,
+            skip_review: false,
+        };
+        let config = UiConfig {
+            system_audio_translate: true,
+            ..Default::default()
+        };
+        live.start(&config, "Good morning", true, false);
+        let first = queue.try_recv().unwrap();
+        let send = |seq, text: &str, complete| {
+            tx.send(TranslationUpdate {
+                seq,
+                result: Ok(text.into()),
+                complete,
+                skip_review: false,
+            })
+            .unwrap()
+        };
+        send(first.seq, "早", false);
+        assert_eq!(live.poll().unwrap().result, "早");
+        assert!(!live.complete && live.provisional);
+        assert_eq!(
+            live.start(&config, "Good morning", false, false).result,
+            "早"
+        );
+        assert!(queue.try_recv().is_err());
+        send(first.seq, "早上好", true);
+        assert_eq!(live.poll().unwrap().result, "早上好");
+        assert!(live.complete && !live.provisional);
+        live.start(&config, "Good evening", false, false);
+        send(first.seq, "过期", true);
+        assert!(live.poll().is_none());
+        live.clear();
+        send(queue.try_recv().unwrap().seq, "过期", true);
+        assert!(live.poll().is_none());
+    }
+
+    #[test]
+    fn selected_sources_never_fall_back_to_unrelated_audio_or_tracks() {
+        use super::{AudioSource, SubtitleSource, subtitle_source};
+        let mut config = UiConfig::default();
+        assert_eq!(
+            subtitle_source(&config, true, Some(5)),
+            SubtitleSource::Device(String::new())
+        );
+        config.system_audio_source = AudioSource::Application {
+            path: String::new(),
+        };
+        assert!(matches!(
+            subtitle_source(&config, true, None),
+            SubtitleSource::Waiting(_)
+        ));
+        config.system_audio_source = AudioSource::Application {
+            path: "player.exe".into(),
+        };
+        assert_eq!(
+            subtitle_source(&config, true, Some(5)),
+            SubtitleSource::Application("player.exe".into())
+        );
+        config.system_audio_source = AudioSource::Tab;
+        assert_eq!(
+            subtitle_source(&config, true, Some(5)),
+            SubtitleSource::Tab(5)
+        );
+        assert!(matches!(
+            subtitle_source(&config, true, None),
+            SubtitleSource::Waiting(_)
+        ));
+        config.system_audio_source = AudioSource::PreferCaptions;
+        assert_eq!(subtitle_source(&config, true, None), SubtitleSource::Track);
+        assert!(matches!(
+            subtitle_source(&config, false, None),
+            SubtitleSource::Device(_)
+        ));
+    }
 
     #[test]
     fn subtitle_language_follows_target_unless_overridden() {

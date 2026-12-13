@@ -11,7 +11,7 @@ pub(super) fn ocr_engine_status(state: State<'_, WebState>) -> String {
 }
 
 #[tauri::command]
-pub(super) fn get_ocr_snapshot(state: State<'_, WebState>) -> Result<OcrSnapshot, String> {
+pub(super) async fn get_ocr_snapshot(state: State<'_, WebState>) -> Result<OcrSnapshot, String> {
     use base64::Engine;
     use image::{ColorType, ImageEncoder, codecs::png::PngEncoder};
     let generation = state.ocr_generation.load(Ordering::Relaxed);
@@ -21,8 +21,13 @@ pub(super) fn get_ocr_snapshot(state: State<'_, WebState>) -> Result<OcrSnapshot
         .map_err(error)?
         .clone()
         .ok_or("尚未截取屏幕")?;
-    let mut png = Vec::new();
-    PngEncoder::new(&mut png)
+    let snapshot = tauri::async_runtime::spawn_blocking(move || {
+        let mut png = Vec::new();
+        PngEncoder::new_with_quality(
+            &mut png,
+            image::codecs::png::CompressionType::Fast,
+            image::codecs::png::FilterType::Sub,
+        )
         .write_image(
             &screen.rgb,
             screen.monitor.width,
@@ -30,21 +35,29 @@ pub(super) fn get_ocr_snapshot(state: State<'_, WebState>) -> Result<OcrSnapshot
             ColorType::Rgb8.into(),
         )
         .map_err(error)?;
+        Ok::<_, String>(OcrSnapshot {
+            desktop: screen.monitor,
+            displays: screen.displays.clone(),
+            image: format!(
+                "data:image/png;base64,{}",
+                base64::engine::general_purpose::STANDARD.encode(png)
+            ),
+            generation,
+        })
+    })
+    .await
+    .map_err(error)??;
     if state.ocr_generation.load(Ordering::Relaxed) != generation {
         return Err("截图已更新，请稍候".to_string());
     }
-    Ok(OcrSnapshot {
-        image: format!(
-            "data:image/png;base64,{}",
-            base64::engine::general_purpose::STANDARD.encode(png)
-        ),
-        generation,
-    })
+    Ok(snapshot)
 }
 
 #[derive(Serialize)]
 pub(super) struct OcrSnapshot {
     image: String,
+    desktop: ocr::MonitorBounds,
+    displays: Vec<ocr::MonitorBounds>,
     generation: u64,
 }
 
@@ -215,8 +228,28 @@ fn close_ocr(app: &AppHandle) -> Result<(), String> {
 pub(super) fn open_ocr(app: &AppHandle) -> Result<(), String> {
     use tauri::Emitter;
     // 截屏先于覆盖层显示，避免把覆盖层自己拍进去。
-    let monitor = ocr::monitor_under_cursor().map_err(error)?;
-    let screen = Arc::new(ocr::capture_monitor(monitor).map_err(error)?);
+    if let Some(window) = app.get_webview_window("ocr")
+        && window.is_visible().map_err(error)?
+    {
+        return window.set_focus().map_err(error);
+    }
+    let displays = app
+        .available_monitors()
+        .map_err(error)?
+        .into_iter()
+        .map(|display| {
+            let position = display.position();
+            let size = display.size();
+            ocr::MonitorBounds {
+                x: position.x,
+                y: position.y,
+                width: size.width,
+                height: size.height,
+            }
+        })
+        .collect();
+    let screen = Arc::new(ocr::capture_desktop(displays).map_err(error)?);
+    let monitor = screen.monitor;
     let generation = app
         .state::<WebState>()
         .ocr_generation

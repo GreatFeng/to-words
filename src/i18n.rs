@@ -82,6 +82,7 @@ mod tests {
         for code in ["en", "ko", "ja"] {
             set_language(code);
             assert_ne!(tr("设置"), "设置");
+            assert_ne!(tr("通用外观"), "通用外观");
         }
         set_language("zh-CN");
         assert_eq!(tr("设置"), "设置");

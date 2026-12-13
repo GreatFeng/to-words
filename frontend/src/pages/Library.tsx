@@ -1,3 +1,4 @@
+import { SettingTitle } from "./SettingHint";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api, type WordRow } from "../api";
 import { t } from "../i18n";
@@ -184,12 +185,11 @@ export function LibraryPage({ language, source, target, onBack }: Props) {
         }}>{label("导出")}</button></div>
     </div></div>}
     {importOpen && <div className="fixed inset-0 z-30 grid place-items-center bg-slate-900/35 p-6"><div className="surface-card flex max-h-[85vh] w-full max-w-2xl flex-col bg-white p-6">
-      <h2 className="mb-4 text-lg font-semibold">{label("批量导入")}</h2>
+      <h2 className="mb-4 text-lg font-semibold"><SettingTitle name={label("批量导入")} hint={label("导入后仍需点击保存，才会写入词库。")} /></h2>
       <button type="button" className="button mb-4 w-fit" onClick={() => importInput.current?.click()}>{label("选择 JSON 文件")}</button>
       <input ref={importInput} type="file" accept=".json,application/json" hidden onChange={event => { void importFile(event.target.files?.[0]); event.target.value = ""; }} />
       <textarea className="app-scrollbar min-h-48 flex-1 resize-y rounded-xl border border-slate-300 bg-white p-4 font-mono text-sm outline-none focus:border-blue-500"
         spellCheck={false} value={importJson} onChange={event => setImportJson(event.target.value)} placeholder={'{"译文": "原文"}'} />
-      <p className="mt-3 text-xs text-slate-500">{label("导入后仍需点击保存，才会写入词库。")}</p>
       <div className="mt-4 flex justify-end gap-2"><button type="button" className="button" onClick={() => { setImportOpen(false); setImportJson(""); }}>{label("取消")}</button>
         <button type="button" className="button button-primary" disabled={!importJson.trim()} onClick={applyImport}>{label("导入")}</button></div>
     </div></div>}

@@ -15,7 +15,13 @@ cargo run
 
 界面使用 React + TailwindCSS + Tauri。Rust 构建脚本会在前端源码变化后自动重新构建静态资源；发布时执行 `cargo build --release`。前端源码在 `frontend/src`，Rust/Tauri 命令和窗口调度在 `src/web_app.rs`，跨程序定位在 `src/platform/caret_position.rs`，SQLite/词库/语音/OCR 由 `src/domain` 与 `src/platform` 复用。
 
-系统声音字幕由 `src/web_app/system_audio_runtime.rs` 协调。`src/platform/voice.rs` 将 WASAPI loopback 音频送给 sherpa-onnx 的有状态流式 Zipformer，增量输出临时字幕；同一段音频在停顿或最长 5 秒边界交给 SenseVoice，最终文字覆盖临时字幕。流式模型只启用 CPU 两个线程，缺少可选模型文件时自动回退到 SenseVoice。当前小模型只支持中英文，因此仅固定为中文或英文的系统声音字幕启用流式预览；自动、韩语和日语模式直接等待最终识别。系统声音识别语言可以固定中英日韩，或跟随目标语言。现用 SenseVoice GGUF 命令行无语言参数，程序在本地缓存模型副本并只修改 GGUF 中的语言查询 token，原模型和麦克风识别不变。副本优先保存在 `%LOCALAPPDATA%/to_words/sensevoice_subtitles`，不可写时回退到 `assets/voice/funasr/.subtitle_cache`；每个固定语种约占 254 MB。字幕 React 窗口可拖动、缩放并将物理像素位置与尺寸保存到 SQLite 设置；每次字幕更新不再重置位置。Chrome 扩展在 `browser-extension/chrome-captions`，通过 `HTMLMediaElement.textTracks` 读取当前播放视频的标准字幕轨道，以扩展来源向 `127.0.0.1:47836` 发送字幕。`src/web_app/browser_captions.rs` 只监听本机回环地址、限制请求体大小并只接受 `chrome-extension://` 来源；新鲜的浏览器轨道字幕优先于系统声音 ASR，轨道失效约 3 秒后恢复 ASR。网站自行绘制的字幕不属于标准轨道，仍由本地语音识别处理。发布包需包含 `assets/voice/streaming/zipformer-small-zh-en` 的四个模型文件和可选的 Chrome 扩展目录；模型下载地址见 [说明](../assets/voice/streaming/README.md)。
+系统声音字幕由 `src/web_app/system_audio_runtime.rs` 协调。`src/platform/voice.rs` 将 WASAPI loopback 音频送给 sherpa-onnx 的有状态流式 Zipformer，增量输出临时字幕；同一段音频在停顿约 200 毫秒或最长 2.5 秒边界交给 SenseVoice，最终文字覆盖临时字幕。流式模型只启用 CPU 两个线程，缺少可选模型文件时自动回退到 SenseVoice。当前小模型只支持中英文，因此仅固定为中文或英文的系统声音字幕启用流式预览；自动、韩语和日语模式以及无流式模型时，SenseVoice 可在检测到语音约 400 毫秒后提交一次预识别。翻译优先检查本地词库，未命中则流式显示译文。按同一段的 speech_started 与 subtitle_first_translation 事件可测量从检测到首段译文返回的时间，不含界面绘制。系统声音识别语言可以固定中英日韩，或跟随目标语言。现用 SenseVoice GGUF 命令行无语言参数，程序在本地缓存模型副本并只修改 GGUF 中的语言查询 token，原模型和麦克风识别不变。副本优先保存在 `%LOCALAPPDATA%/to_words/sensevoice_subtitles`，不可写时回退到 `assets/voice/funasr/.subtitle_cache`；每个固定语种约占 254 MB。字幕 React 窗口可拖动、缩放并将物理像素位置与尺寸保存到 SQLite 设置；每次字幕更新不再重置位置。
+
+字幕通过设置字段 `system_audio_source` 选择来源。旧配置默认 `system`，按播放设备回采。`application` 只保存可执行文件的完整路径，`src/platform/audio_apps.rs` 枚举可见窗口和音频会话，优先选择正在播放的实例，将同路径子进程归到根进程。使用 [Windows 进程回采](https://learn.microsoft.com/en-us/samples/microsoft/windows-classic-samples/applicationloopbackaudio-sample/) 监听该进程树，不依赖输出设备。切换来源时丢弃上个会话的音频、识别事件以及迟到的翻译结果。
+
+Chrome 扩展在 `browser-extension/chrome-captions`。选择 `tab` 时，在目标页点击图标，由 [Chrome tabCapture](https://developer.chrome.com/docs/extensions/reference/api/tabCapture) 授权单个标签页。离屏文档负责回放和降采样，通过本机 `127.0.0.1:47836` 传输每包 100 ms、16 kHz 单声道 PCM16LE 数据。`src/web_app/browser_captions.rs` 按扩展来源和会话标识接收，超过 3 秒未收到数据则结束会话。只有显式选择 `prefer_captions` 才会使用扩展提供的标准字幕轨道，并在字幕失效时回退到系统设备。运行 `node --test browser-extension/chrome-captions/*.test.js` 检查扩展。
+
+发布包需包含 `assets/voice/streaming/zipformer-small-zh-en` 的四个模型文件和可选的 Chrome 扩展目录；模型下载地址见 [说明](../assets/voice/streaming/README.md)。
 
 程序启动后在后台运行，不会自动弹出查询框。系统托盘出现图标即表示程序已经启动。
 
@@ -57,7 +63,7 @@ Whisper CLI 的计算线程数自动取可用逻辑处理器数与 8 的较小�
 
 ### 本地 OCR
 
-按 OCR 快捷键后，程序会先隐藏窗口并截取鼠标所在显示器，再显示截图供框选。松开鼠标后选区不会消失，而是稍后自动识别并在选区旁预览译文；拖动选区内部可移动，拖动右下角斜线可缩放，调整后会重新识别。点击选区旁的「√」复制 OCR 原文并关闭整个框选界面，译文同时消失；点击「×」或按 `Esc` 可取消。截图只在本机内存中处理，不上传网络，也不修改词库。
+按 OCR 快捷键后，程序会枚举所有显示器，以物理坐标的外接矩形截取整个虚拟桌面。选区按 WebView 视口比例换算回物理像素，支持负坐标、上下排列和跨屏拖选。确认按钮和阅读面板放在与选区重叠面积最大的显示器内。截图沿用单边 16,384 像素、总计 4,000 万像素的内存限制。松开鼠标后选区不会消失，而是稍后自动识别并在选区旁预览译文；拖动选区内部可移动，拖动右下角斜线可缩放，调整后会重新识别。点击选区旁的「√」复制 OCR 原文并关闭整个框选界面，译文同时消失；点击「×」或按 `Esc` 可取消。截图只在本机内存中处理，不上传网络，也不修改词库。
 
 设置项 `ocr_auto_translate` 默认 `true`。选区稳定 300 毫秒后在后台进行本地 OCR；开启设置项后再把识别文字发送给 DeepSeek，请求译成设置中的原始语言，原始语言为 `auto` 时使用简体中文 `cn`。译文直接画在同一截图窗口的选区下沿，缩小后的确认/取消按钮贴在选区右侧下方，不占用译文的空间；屏幕下方空间不足时译文移到选区上方。没有独立文本框或窗口。确认时仅复制 OCR 原文，关闭选区后译文一起消失；即使翻译失败也可复制原文。如果确认时本地识别还没完成，窗口先关闭，识别完成后再复制原文。关闭设置项时不请求翻译；没有 Key、凭据读取失败或翻译失败时，在选区旁显示原因。OCR 截图不会发送给 API；文字发送可能产生费用。此项独立于查询框的 `ai_translation` 开关，不会自动修改词库。
 

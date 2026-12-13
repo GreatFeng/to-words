@@ -70,8 +70,14 @@ pub(crate) fn record(
     let (ready_tx, ready_rx) = mpsc::channel();
     let render_stop = Arc::clone(&stop);
     let output_device = output_device.to_owned();
-    let render_worker =
-        std::thread::spawn(move || loopback(render_stop, render_tx, ready_tx, &output_device));
+    let render_worker = std::thread::spawn(move || {
+        loopback(
+            render_stop,
+            render_tx,
+            ready_tx,
+            Loopback::Device(&output_device),
+        )
+    });
     let readiness = ready_rx
         .recv_timeout(Duration::from_secs(4))
         .context("无法启动系统播放声音回采");
@@ -200,7 +206,7 @@ pub(crate) fn record_playback(
     device_id: &str,
 ) -> Result<()> {
     let (ready, _receiver) = mpsc::channel();
-    loopback(stop, sender, ready, device_id)
+    loopback(stop, sender, ready, Loopback::Device(device_id))
 }
 
 #[cfg(not(windows))]
@@ -213,30 +219,60 @@ pub(crate) fn record_playback(
 }
 
 #[cfg(windows)]
+pub(crate) fn record_application(
+    stop: Arc<AtomicBool>,
+    sender: Sender<Vec<i16>>,
+    path: &str,
+) -> Result<()> {
+    let (ready, _) = mpsc::channel();
+    wasapi::initialize_mta()
+        .ok()
+        .context("无法初始化程序声音回采线程")?;
+    let target = super::audio_apps::resolve(path)?;
+    loopback(stop, sender, ready, Loopback::Application(target))
+}
+
+#[cfg(windows)]
+enum Loopback<'a> {
+    Device(&'a str),
+    Application(super::audio_apps::Target),
+}
+
+#[cfg(windows)]
 fn loopback(
     stop: Arc<AtomicBool>,
     sender: Sender<Vec<i16>>,
     ready: Sender<Result<()>>,
-    device_id: &str,
+    source: Loopback<'_>,
 ) -> Result<()> {
     use wasapi::{DeviceEnumerator, Direction, SampleType, StreamMode, WaveFormat, initialize_mta};
 
     let setup = (|| {
-        initialize_mta()
-            .ok()
-            .context("无法初始化系统声音回采线程")?;
-        let devices = DeviceEnumerator::new()?;
-        let device = if device_id.is_empty() {
-            devices
-                .get_default_device(&Direction::Render)
-                .context("没有默认播放设备")?
-        } else {
-            devices
-                .get_device(device_id)
-                .context("所选的系统声音播放设备不可用")?
+        let (mut client, period) = match &source {
+            Loopback::Application(target) => (
+                wasapi::AudioClient::new_application_loopback_client(target.pid, true)
+                    .context("无法捕获指定程序的声音，需要 Windows 版本 20348 或更高版本")?,
+                0,
+            ),
+            Loopback::Device(device_id) => {
+                initialize_mta()
+                    .ok()
+                    .context("无法初始化系统声音回采线程")?;
+                let devices = DeviceEnumerator::new()?;
+                let device = if device_id.is_empty() {
+                    devices
+                        .get_default_device(&Direction::Render)
+                        .context("没有默认播放设备")?
+                } else {
+                    devices
+                        .get_device(device_id)
+                        .context("所选的系统声音播放设备不可用")?
+                };
+                let client = device.get_iaudioclient()?;
+                let (_, period) = client.get_device_period()?;
+                (client, period)
+            }
         };
-        let mut client = device.get_iaudioclient()?;
-        let (_, period) = client.get_device_period()?;
         let format = WaveFormat::new(16, 16, &SampleType::Int, SAMPLE_RATE, 1, None);
         client
             .initialize_client(
@@ -250,11 +286,11 @@ fn loopback(
             .context("无法以 16 kHz 单声道回采系统播放声音")?;
         let event = client.set_get_eventhandle()?;
         let capture = client.get_audiocaptureclient()?;
-        let buffer = vec![0_u8; client.get_buffer_size()? as usize * 4];
+        // Process loopback has no valid endpoint buffer size. Size each read by packet.
         client.start_stream()?;
-        Ok::<_, anyhow::Error>((client, event, capture, buffer))
+        Ok::<_, anyhow::Error>((client, event, capture))
     })();
-    let (client, event, capture, mut buffer) = match setup {
+    let (client, event, capture) = match setup {
         Ok(value) => value,
         Err(error) => {
             let _ = ready.send(Err(anyhow::anyhow!("{error:#}")));
@@ -263,16 +299,24 @@ fn loopback(
     };
     let _ = ready.send(Ok(()));
     let outcome = (|| -> Result<()> {
+        let mut buffer = Vec::new();
         while !stop.load(Ordering::Acquire) {
+            if matches!(&source, Loopback::Application(t) if !t.running()) {
+                bail!("所选程序已退出");
+            }
             match event.wait_for_event(200) {
                 Ok(()) | Err(wasapi::WasapiError::EventTimeout) => {}
                 Err(error) => return Err(error).context("等待系统播放声音失败"),
             }
-            while capture
-                .get_next_packet_size()?
-                .is_some_and(|frames| frames > 0)
-            {
-                let (frames, _) = capture.read_from_device(&mut buffer)?;
+            while let Some(frames) = capture.get_next_packet_size()?.filter(|n| *n > 0) {
+                if frames as usize > SAMPLE_RATE {
+                    bail!("播放声音数据包过大");
+                }
+                buffer.resize(frames as usize * 2, 0);
+                let (frames, info) = capture.read_from_device(&mut buffer)?;
+                if info.flags.silent {
+                    buffer.fill(0);
+                }
                 if frames == 0 {
                     break;
                 }
@@ -311,6 +355,36 @@ mod tests {
         assert_eq!(float_to_pcm(2.0), 32767);
         assert_eq!(float_to_pcm(-2.0), -32767);
         assert!((pcm_to_float(16384) - 0.5).abs() < 0.0001);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires Windows build 20348 or later"]
+    fn application_loopback_opens_for_test_process_only() {
+        use super::*;
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = stop.clone();
+        let (tx, _rx) = mpsc::channel();
+        let (ready, started) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            wasapi::initialize_mta().ok().unwrap();
+            let target = crate::platform::audio_apps::Target::open(std::process::id()).unwrap();
+            assert!(target.running());
+            loopback(worker_stop, tx, ready, Loopback::Application(target))
+        });
+        started
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(350));
+        stop.store(true, Ordering::Release);
+        worker.join().unwrap().unwrap();
+        let paths = crate::platform::audio_apps::list().unwrap();
+        assert!(paths.iter().all(|p| std::path::Path::new(p).is_absolute()));
+        assert_eq!(
+            paths.iter().collect::<std::collections::HashSet<_>>().len(),
+            paths.len()
+        );
     }
 
     #[cfg(windows)]

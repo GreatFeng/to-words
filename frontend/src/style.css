@@ -13,6 +13,15 @@ html, body, #root { width: 100%; height: 100%; margin: 0; overflow: hidden; }
 button, input, textarea, select { font: inherit; }
 button { cursor: pointer; }
 
+.settings-nav button { font-size: 14px; line-height: 20px; }
+.settings-nav button[aria-pressed] { font-size: 13px; }
+.settings-nav button[aria-pressed="true"] { font-weight: 600; }
+@media (max-height: 550px) {
+  .settings-nav { padding-block: 6px; }
+  .settings-nav > button { padding-block: 4px; margin-bottom: 2px; }
+  .settings-nav button[aria-pressed] { padding-block: 2px; }
+}
+
 .app-scrollbar::-webkit-scrollbar { width: 9px; height: 9px; }
 .app-scrollbar::-webkit-scrollbar-thumb { border-radius: 9px; background: #c9ccd0; border: 2px solid transparent; background-clip: padding-box; }
 
