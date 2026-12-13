@@ -121,8 +121,15 @@ fn position_system_audio(app: &AppHandle) {
         .lock()
         .ok()
         .and_then(|config| config.subtitle_bounds);
-    let (x, y, width, height) = if let Some(saved) = saved {
-        (saved.x, saved.y, saved.width, saved.height)
+    let (x, y, width, height) = if let Some(bounds) = saved.and_then(|saved| {
+        crate::platform::window_monitor::restored_subtitle_bounds(
+            saved.x,
+            saved.y,
+            saved.width,
+            saved.height,
+        )
+    }) {
+        bounds
     } else {
         let height = 115_u32;
         let Some((x, y, width)) = crate::platform::window_monitor::subtitle_bounds(1020, height)
@@ -152,12 +159,18 @@ fn show_subtitle(app: &AppHandle, display: VoiceDisplay) -> bool {
         let sent = app.emit_to("system_audio", "system-audio-display", display);
         if let Err(reason) = &shown {
             eprintln!("系统声音字幕窗口无法显示：{reason}");
+            if let Ok(mut current) = app.state::<WebState>().system_audio_display.lock() {
+                current.status = format!("系统声音字幕窗口无法显示：{reason}");
+            }
         }
         if let Err(reason) = &sent {
             eprintln!("系统声音字幕更新失败：{reason}");
         }
         shown.is_ok() && sent.is_ok()
     } else {
+        if let Ok(mut current) = app.state::<WebState>().system_audio_display.lock() {
+            current.status = "系统声音字幕窗口不存在".into();
+        }
         false
     }
 }
@@ -241,8 +254,16 @@ pub(super) fn start_system_audio_worker(app: AppHandle) {
                 if was_enabled {
                     generation = generation.wrapping_add(1);
                     previous_cached_subtitle = None;
-                    hide_subtitle(&app);
-                    hide_at = None;
+                    // The shortcut also turns both switches off. Show that
+                    // transition so it cannot be mistaken for a failed hotkey.
+                    show_subtitle(
+                        &app,
+                        VoiceDisplay {
+                            status: "系统声音字幕与翻译已关闭".into(),
+                            ..Default::default()
+                        },
+                    );
+                    hide_at = Some(Instant::now() + Duration::from_secs(2));
                     awaiting_audio_since = None;
                 }
                 if let Some(active) = &mut session {

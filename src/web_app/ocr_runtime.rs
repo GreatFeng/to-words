@@ -90,7 +90,7 @@ pub(super) async fn recognize_ocr(
     .ok_or("请框选至少 8×8 像素的区域")?;
     let source = config.source_language.clone();
     let target = config.translation_language.clone();
-    let original = tauri::async_runtime::spawn_blocking(move || {
+    let recognized = tauri::async_runtime::spawn_blocking(move || {
         ocr::recognize_selection(&screen, region, &source, &target).map_err(error)
     })
     .await
@@ -100,6 +100,18 @@ pub(super) async fn recognize_ocr(
     {
         return Err("OCR 选区已变化，请查看最新识别结果".to_string());
     }
+    let original = recognized.text;
+    let lines: Vec<_> = recognized
+        .lines
+        .into_iter()
+        .map(|mut line| {
+            line.x *= rect.width / region.width as f32;
+            line.y *= rect.height / region.height as f32;
+            line.width *= rect.width / region.width as f32;
+            line.height *= rect.height / region.height as f32;
+            line
+        })
+        .collect();
     *state.ocr_original.lock().map_err(error)? = Some(original.clone());
     let translation_target = if config.source_language == "auto" {
         "cn".to_string()
@@ -114,6 +126,8 @@ pub(super) async fn recognize_ocr(
         return Ok(OcrResult {
             original,
             translation: String::new(),
+            lines,
+            translations: Vec::new(),
             status: String::new(),
             show_original: config.ocr_show_original,
         });
@@ -122,27 +136,47 @@ pub(super) async fn recognize_ocr(
         return Ok(OcrResult {
             original,
             translation: String::new(),
+            lines,
+            translations: Vec::new(),
             status: "未配置 DeepSeek API Key，已保留识别原文".into(),
             show_original: config.ocr_show_original,
         });
     };
     let text = original.clone();
+    let source_lines: Vec<_> = lines.iter().map(|line| line.text.clone()).collect();
     let result = tauri::async_runtime::spawn_blocking(move || {
+        if (2..=24).contains(&source_lines.len()) {
+            if let Some(translations) = ai::translate_ocr_lines(
+                &source_lines,
+                &translation_target,
+                &key,
+                config.ai_politeness,
+            )
+            .map_err(error)?
+            {
+                return Ok((translations.join("\n"), translations));
+            }
+        }
         ai::translate_ocr_text(&text, &translation_target, &key, config.ai_politeness)
+            .map(|translation| (translation, Vec::new()))
             .map_err(error)
     })
     .await
     .map_err(error)?;
     match result {
-        Ok(translation) => Ok(OcrResult {
+        Ok((translation, translations)) => Ok(OcrResult {
             original,
             translation,
+            lines,
+            translations,
             status: String::new(),
             show_original: config.ocr_show_original,
         }),
         Err(message) => Ok(OcrResult {
             original,
             translation: String::new(),
+            lines,
+            translations: Vec::new(),
             status: message,
             show_original: config.ocr_show_original,
         }),

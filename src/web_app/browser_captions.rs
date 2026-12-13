@@ -18,6 +18,7 @@ pub(super) struct BrowserCaptionState {
 impl BrowserCaptionState {
     pub(super) fn active(&self) -> bool {
         self.has_track
+            && !self.text.trim().is_empty()
             && self
                 .updated
                 .is_some_and(|time| time.elapsed() < Duration::from_secs(3))
@@ -151,6 +152,16 @@ mod tests {
     #[test]
     fn stale_browser_captions_do_not_override_audio_recognition() {
         let state = BrowserCaptionState::default();
+        assert!(!state.active());
+    }
+
+    #[test]
+    fn empty_caption_track_does_not_suppress_audio_recognition() {
+        let state = BrowserCaptionState {
+            text: String::new(),
+            has_track: true,
+            updated: Some(std::time::Instant::now()),
+        };
         assert!(!state.active());
     }
 

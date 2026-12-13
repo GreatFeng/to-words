@@ -13,10 +13,14 @@ pub(crate) mod ocr;
 pub(crate) mod piper_tts;
 pub(crate) mod selected_text;
 #[cfg(windows)]
+pub(crate) mod single_instance;
+#[cfg(windows)]
 pub(crate) mod streaming_asr;
 pub(crate) mod tts_output;
 pub(crate) mod voice;
 pub(crate) mod voice_aec;
+#[cfg(windows)]
+pub(crate) mod voice_gain;
 pub(crate) mod voice_identity;
 pub(crate) mod voice_input;
 pub(crate) mod voice_metrics;

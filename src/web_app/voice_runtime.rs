@@ -151,6 +151,7 @@ fn begin_command_recording(app: &AppHandle) -> Result<VoiceSession, String> {
         config.voice_owner_filter,
         config.voice_playback_filter,
         &config.voice_input_device,
+        &config.system_audio_device,
     )
     .map_err(error)
 }
@@ -195,6 +196,7 @@ fn begin_normal_recording(
         config.voice_owner_filter,
         config.voice_playback_filter,
         &config.voice_input_device,
+        &config.system_audio_device,
         Duration::from_secs(if started_by_command { 45 } else { 15 }),
     )
     .map_err(error)?;
@@ -311,9 +313,12 @@ pub(super) async fn register_voice_profile(
 ) -> Result<(), String> {
     use tauri::Emitter;
     let config = state.config.lock().map_err(error)?.clone();
-    let receiver =
-        voice_identity::start_enrollment(config.voice_playback_filter, &config.voice_input_device)
-            .map_err(error)?;
+    let receiver = voice_identity::start_enrollment(
+        config.voice_playback_filter,
+        &config.voice_input_device,
+        &config.system_audio_device,
+    )
+    .map_err(error)?;
     tauri::async_runtime::spawn_blocking(move || {
         for event in receiver {
             match event {
@@ -774,7 +779,7 @@ pub(super) fn start_voice_worker(app: AppHandle, controls: Receiver<VoiceControl
                                 status: if command_mode {
                                     "请说出要修改的设置…"
                                 } else {
-                                    "正在聆听…"
+                                    "已检测到语音，等待停顿…"
                                 }
                                 .into(),
                             },
@@ -1051,10 +1056,14 @@ pub(super) fn start_voice_worker(app: AppHandle, controls: Receiver<VoiceControl
                                 VoiceDisplay {
                                     original: String::new(),
                                     result: String::new(),
-                                    status: format!("录音失败：{reason}"),
+                                    status: if reason.starts_with("未检测到说话声") {
+                                        reason
+                                    } else {
+                                        format!("录音失败：{reason}")
+                                    },
                                 },
                             );
-                            hide_at = Some(Instant::now() + Duration::from_secs(1));
+                            hide_at = Some(Instant::now() + Duration::from_secs(5));
                         } else if ai_pending == 0 && !command_ai_pending && hide_at.is_none() {
                             hide_at = Some(Instant::now() + Duration::from_secs(1));
                         }

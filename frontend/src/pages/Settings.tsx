@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { api, type AudioInputDevice, type AudioOutputDevice, type LanguageOption, type LocalTtsVoice, type UiConfig } from "../api";
 import { t } from "../i18n";
 import { availableVoices, findConfiguredVoice, findLocalVoice, speechLanguage } from "../localSpeech";
@@ -82,7 +83,6 @@ export function SettingsPage() {
   const [noticeRevision, setNoticeRevision] = useState(0);
   const [noticeDuration, setNoticeDuration] = useState(2400);
   const setNotice = (value: string, duration = 2400) => { setNoticeState(value); setNoticeDuration(duration); setNoticeRevision(current => current + 1); };
-  const [busy, setBusy] = useState(false);
   const [apiKey, setApiKey] = useState("");
   const [hasApiKey, setHasApiKey] = useState(false);
   const [voiceRegistered, setVoiceRegistered] = useState(false);
@@ -97,15 +97,83 @@ export function SettingsPage() {
   const [windowsTtsVoices, setWindowsTtsVoices] = useState<LocalTtsVoice[]>([]);
   const [audioDevices, setAudioDevices] = useState<AudioOutputDevice[]>([]);
   const [inputDevices, setInputDevices] = useState<AudioInputDevice[]>([]);
+  const [microphoneTestBusy, setMicrophoneTestBusy] = useState(false);
+  const [microphoneTestStatus, setMicrophoneTestStatus] = useState("");
+  const [systemAudioStatus, setSystemAudioStatus] = useState("");
   const [playbackError, setPlaybackError] = useState("");
   const previewAudio = useRef<HTMLAudioElement | null>(null);
   const micTogglePending = useRef(false);
+  const savedConfig = useRef<string | null>(null);
+  const latestConfig = useRef<UiConfig | null>(null);
+  const pendingConfig = useRef<UiConfig | null>(null);
+  const saveTimer = useRef<number | null>(null);
+  const saveJob = useRef<Promise<boolean> | null>(null);
+
+  const flushAutoSave = (): Promise<boolean> => {
+    if (saveTimer.current !== null) window.clearTimeout(saveTimer.current);
+    saveTimer.current = null;
+    if (saveJob.current) return saveJob.current;
+    if (!pendingConfig.current) return Promise.resolve(true);
+    const job = (async () => {
+      while (pendingConfig.current) {
+        const draft = pendingConfig.current;
+        pendingConfig.current = null;
+        if (JSON.stringify(draft) === savedConfig.current) continue;
+        try {
+          await api.saveConfig(draft);
+          savedConfig.current = JSON.stringify(draft);
+        } catch (error) {
+          // A newer edit may already have corrected the rejected value.
+          if (pendingConfig.current) continue;
+          pendingConfig.current = draft;
+          setNotice(String(error), 6000);
+          return false;
+        }
+      }
+      setNotice(t("配置已保存并立即生效。", latestConfig.current?.ui_language ?? "zh-CN"), 1200);
+      return true;
+    })();
+    saveJob.current = job;
+    void job.finally(() => { if (saveJob.current === job) saveJob.current = null; });
+    return job;
+  };
+
+  const closeSettings = async () => {
+    const current = latestConfig.current;
+    if (current && JSON.stringify(current) !== savedConfig.current) pendingConfig.current = current;
+    if (await flushAutoSave()) await getCurrentWindow().hide();
+  };
 
   useEffect(() => {
-    api.getConfig().then(setConfig).catch(error => setNotice(String(error)));
+    let active = true;
+    api.getConfig().then(saved => { if (!active) return; savedConfig.current = JSON.stringify(saved); latestConfig.current = saved; setConfig(saved); })
+      .catch(error => setNotice(String(error)));
     api.languages().then(setLanguages).catch(() => {});
     api.hasApiKey().then(setHasApiKey).catch(error => setNotice(String(error)));
     api.voiceRegistered().then(setVoiceRegistered).catch(() => {});
+    return () => { active = false; };
+  }, []);
+  useEffect(() => {
+    if (!config || savedConfig.current === null) return;
+    latestConfig.current = config;
+    if (JSON.stringify(config) === savedConfig.current) {
+      pendingConfig.current = null;
+      if (saveTimer.current !== null) window.clearTimeout(saveTimer.current);
+      saveTimer.current = null;
+      return;
+    }
+    pendingConfig.current = config;
+    if (saveTimer.current !== null) window.clearTimeout(saveTimer.current);
+    saveTimer.current = window.setTimeout(() => { void flushAutoSave(); }, 350);
+  }, [config]);
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+      event.preventDefault();
+      void closeSettings();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => { window.removeEventListener("keydown", onKeyDown); };
   }, []);
   useEffect(() => {
     const cancelRecording = () => { setRecordingShortcut(null); void api.setShortcutRecording(false); };
@@ -170,6 +238,16 @@ export function SettingsPage() {
       if (!cancelled) { setPlaybackVoices(voices.filter(voice => voice.localService)); setPlaybackError(""); }
     }).catch(error => { if (!cancelled) { setPlaybackVoices([]); setPlaybackError(String(error)); } });
     return () => { cancelled = true; };
+  }, [active]);
+  useEffect(() => {
+    if (active !== "voice") return;
+    let mounted = true;
+    const refresh = () => void api.systemAudioDisplay()
+      .then(display => { if (mounted) setSystemAudioStatus(display.status); })
+      .catch(error => { if (mounted) setSystemAudioStatus(String(error)); });
+    refresh();
+    const timer = window.setInterval(refresh, 1000);
+    return () => { mounted = false; window.clearInterval(timer); };
   }, [active]);
   useEffect(() => () => { previewAudio.current?.pause(); window.speechSynthesis?.cancel(); }, []);
 
@@ -240,13 +318,6 @@ export function SettingsPage() {
     utterance.voice = voice;
     utterance.lang = voice.lang;
     synthesis.speak(utterance);
-  };
-
-  const save = async () => {
-    setBusy(true);
-    try { await api.saveConfig(config); setNotice(label("配置已保存并立即生效。"), 1200); }
-    catch (error) { setNotice(String(error)); }
-    finally { setBusy(false); }
   };
 
   if (editingWords) return <LibraryPage language={config.ui_language} source={config.source_language === "auto" ? "cn" : config.source_language} target={config.translation_language} onBack={() => { setEditingWords(false); setShowScrollTop(false); }} />;
@@ -341,6 +412,30 @@ export function SettingsPage() {
                 {inputDevices.map(device => <option key={device.id} value={device.id}>{device.name}</option>)}
               </select>
             </label>
+            <div className="flex flex-wrap items-center gap-3 text-xs text-slate-600">
+              <button type="button" className="button" disabled={microphoneTestBusy} onClick={async () => {
+                setMicrophoneTestBusy(true);
+                setMicrophoneTestStatus(config.voice_playback_filter
+                  ? label("请对着麦克风说话，过滤模式测试持续 6 秒…")
+                  : label("请对着麦克风说话，测试持续 3 秒…"));
+                try {
+                  const result = await api.testMicrophone(config.voice_input_device, config.voice_playback_filter, config.system_audio_device);
+                  const level = `${config.voice_playback_filter ? label("过滤后音量") : label("原始音量")} ${result.max_rms_percent.toFixed(2)}% → ${label("增强后")} ${result.enhanced_rms_percent.toFixed(2)}%`;
+                  const filterDetail = config.voice_playback_filter
+                    ? ` · ${label("过滤路径")}：${label(result.filter_backend === "software" ? "软件消除" : result.filter_backend === "hardware" ? "Windows 硬件消除" : "未确定")}`
+                      + (result.filter_input_percent === null ? "" : ` · ${label("消除前麦克风音量")} ${result.filter_input_percent.toFixed(2)}%`)
+                      + (result.filter_reference_percent === null ? "" : ` · ${label("播放参考音量")} ${result.filter_reference_percent.toFixed(2)}%`)
+                    : "";
+                  setMicrophoneTestStatus(result.captured_ms < 500
+                    ? label("未收到麦克风数据，请检查所选设备与 Windows 麦克风权限")
+                    : result.speech_detected
+                      ? `${label("已触发语音检测")} · ${level}${filterDetail}`
+                      : `${label("未触发语音检测")} · ${level}${filterDetail}`);
+                } catch (error) { setMicrophoneTestStatus(`${label("麦克风测试失败")}：${String(error)}`); }
+                finally { setMicrophoneTestBusy(false); }
+              }}>{label("测试麦克风（3 秒）")}</button>
+              <span role="status">{microphoneTestStatus}</span>
+            </div>
             <Switch label={label("是否保持语音输入")} checked={config.voice_keep_input} onChange={value => update("voice_keep_input", value)} />
             <Switch label={label("按住语音快捷键说话，松开后停止")} checked={config.voice_hold_to_talk} onChange={value => update("voice_hold_to_talk", value)} />
             <Switch label={label("多条词库匹配时自动输入第一条")} checked={config.voice_auto_copy_first} onChange={value => update("voice_auto_copy_first", value)} />
@@ -375,6 +470,7 @@ export function SettingsPage() {
             <div className="grid gap-2 border-t border-slate-200 pt-4">
               <Switch label={label("系统声音字幕")} checked={config.system_audio_monitor} onChange={value => update("system_audio_monitor", value)} />
               <Switch label={label("字幕翻译为原始语言")} checked={config.system_audio_translate} onChange={value => update("system_audio_translate", value)} />
+              {systemAudioStatus && <p role="status" className="text-xs text-slate-600">{label(systemAudioStatus)}</p>}
               <label className="grid gap-2 text-sm text-slate-700">{label("系统声音识别语言")}
                 <select className="field" value={config.system_audio_language} onChange={event => update("system_audio_language", event.target.value)}>
                   <option value="target">{label("跟随目标语言")}</option>
@@ -393,7 +489,7 @@ export function SettingsPage() {
                   {audioDevices.map(device => <option key={device.id} value={device.id}>{device.name}</option>)}
                 </select>
               </label>
-              <p className="text-xs text-slate-600">{label("选择网页视频实际使用的播放设备；原始语言为自动识别时，字幕译为简体中文。翻译需要 DeepSeek API Key。")}</p>
+              <p className="text-xs text-slate-600">{label("选择实际播放声音的设备；过滤电脑播放声也使用它作为参考。原始语言自动识别时字幕译为简体中文，翻译需要 DeepSeek API Key。")}</p>
             </div>
             <Slider label={label("语音停顿时间（秒）")} value={config.voice_silence_seconds} min={0.2} max={3} step={0.1} unit="s" onChange={value => update("voice_silence_seconds", value)} />
             <Slider label={label("指令模式停顿时间（秒）")} value={config.command_silence_seconds} min={0.3} max={3} step={0.1} unit="s" onChange={value => update("command_silence_seconds", value)} />
@@ -474,7 +570,6 @@ export function SettingsPage() {
     <footer className="flex shrink-0 items-center justify-end gap-3 border-t border-white/80 bg-white/75 px-8 py-4 backdrop-blur-xl">
       {notice && <span role="status" className="mr-auto max-w-lg truncate text-sm text-slate-600">{notice}</span>}
       <button type="button" className="button" onClick={() => api.getDefaultConfig().then(setConfig).catch(error => setNotice(String(error)))}>{label("恢复默认值")}</button>
-      <button type="button" className="button button-primary" disabled={busy} onClick={save}>{label("保存并应用")}</button>
       {showScrollTop && <button type="button" className="button w-9 px-0" aria-label={label("返回顶部")}
         onClick={() => scrollArea.current?.scrollTo({ top: 0, behavior: "smooth" })}>
         <svg width="18" height="18" viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="m5.5 11.5 4.5-4 4.5 4" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" /></svg>

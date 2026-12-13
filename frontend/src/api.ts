@@ -64,7 +64,17 @@ export type LanguageOption = { code: string; name: string };
 export type LocalTtsVoice = { id: string; name: string; lang: string };
 export type AudioOutputDevice = { id: string; name: string };
 export type AudioInputDevice = { id: string; name: string };
-export type OcrResult = { original: string; translation: string; status: string; show_original: boolean };
+export type MicrophoneTestResult = {
+  captured_ms: number;
+  max_rms_percent: number;
+  enhanced_rms_percent: number;
+  speech_detected: boolean;
+  filter_backend: string;
+  filter_input_percent: number | null;
+  filter_reference_percent: number | null;
+};
+export type OcrLine = { text: string; x: number; y: number; width: number; height: number };
+export type OcrResult = { original: string; translation: string; lines: OcrLine[]; translations: string[]; status: string; show_original: boolean };
 export type OcrSnapshot = { image: string; generation: number };
 export type OcrRectangle = { x: number; y: number; width: number; height: number };
 
@@ -75,6 +85,7 @@ export const api = {
   windowsTtsVoices: () => invoke<LocalTtsVoice[]>("list_windows_tts_voices"),
   audioOutputDevices: () => invoke<AudioOutputDevice[]>("list_audio_output_devices"),
   audioInputDevices: () => invoke<AudioInputDevice[]>("list_audio_input_devices"),
+  testMicrophone: (deviceId: string, playbackFilter: boolean, outputDevice: string) => invoke<MicrophoneTestResult>("test_microphone", { deviceId, playbackFilter, outputDevice }),
   synthesizePiper: (voiceId: string, text: string) => invoke<string>("synthesize_piper", { voiceId, text }),
   synthesizeWindows: (voiceId: string, text: string) => invoke<string>("synthesize_windows", { voiceId, text }),
   saveConfig: (config: UiConfig) => invoke<void>("save_config", { config }),

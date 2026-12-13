@@ -21,5 +21,10 @@ pub fn migrate_data_report() -> anyhow::Result<()> {
 }
 
 pub fn run_react() -> anyhow::Result<()> {
+    #[cfg(windows)]
+    let _single_instance = match platform::single_instance::SingleInstance::acquire()? {
+        Some(instance) => instance,
+        None => return Ok(()),
+    };
     web_app::run()
 }

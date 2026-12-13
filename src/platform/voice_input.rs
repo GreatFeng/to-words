@@ -26,6 +26,119 @@ pub(crate) struct AudioInputDevice {
     name: String,
 }
 
+#[derive(Serialize)]
+pub(crate) struct MicrophoneTestResult {
+    pub(crate) captured_ms: u64,
+    pub(crate) max_rms_percent: f32,
+    pub(crate) enhanced_rms_percent: f32,
+    pub(crate) speech_detected: bool,
+    pub(crate) filter_backend: String,
+    pub(crate) filter_input_percent: Option<f32>,
+    pub(crate) filter_reference_percent: Option<f32>,
+}
+
+#[cfg(windows)]
+pub(crate) fn test_device(
+    device_id: &str,
+    playback_filter: bool,
+    output_device: &str,
+) -> Result<MicrophoneTestResult> {
+    use std::sync::mpsc;
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let (sender, receiver) = mpsc::channel();
+    let worker_stop = Arc::clone(&stop);
+    let device_id = device_id.to_owned();
+    let output_device = output_device.to_owned();
+    let probe =
+        playback_filter.then(|| Arc::new(crate::platform::voice_aec::FilterProbe::default()));
+    let worker_probe = probe.clone();
+    let worker = std::thread::spawn(move || {
+        let trace = VoiceTrace::new("microphone_test")?;
+        if playback_filter {
+            crate::platform::voice_aec::record_with_probe(
+                worker_stop,
+                sender,
+                true,
+                trace,
+                &device_id,
+                &output_device,
+                worker_probe,
+            )
+        } else {
+            crate::platform::voice::record_microphone(worker_stop, sender, true, trace, &device_id)
+        }
+    });
+    let started = Instant::now();
+    let test_duration = if playback_filter { 6 } else { 3 };
+    while started.elapsed() < Duration::from_secs(test_duration) && !worker.is_finished() {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    stop.store(true, Ordering::Release);
+    worker
+        .join()
+        .map_err(|_| anyhow::anyhow!("麦克风测试线程意外退出"))??;
+
+    let mut sample_count = 0_u64;
+    let mut max_rms = 0.0_f32;
+    let mut enhanced_max_rms = 0.0_f32;
+    let mut speech_detected = false;
+    let mut gain = crate::platform::voice_gain::VoiceGain::new();
+    let mut gate = crate::platform::voice::SpeechGate::new(0.6, true);
+    for chunk in receiver.try_iter() {
+        sample_count += chunk.len() as u64;
+        for frame in chunk.chunks(SAMPLE_RATE / 10) {
+            let mean_square = frame
+                .iter()
+                .map(|&sample| (sample as f64).powi(2))
+                .sum::<f64>()
+                / frame.len().max(1) as f64;
+            max_rms = max_rms.max(mean_square.sqrt() as f32);
+        }
+        let enhanced = gain.process(chunk);
+        for frame in enhanced.chunks(SAMPLE_RATE / 10) {
+            let mean_square = frame
+                .iter()
+                .map(|&sample| (sample as f64).powi(2))
+                .sum::<f64>()
+                / frame.len().max(1) as f64;
+            enhanced_max_rms = enhanced_max_rms.max(mean_square.sqrt() as f32);
+        }
+        if !enhanced.is_empty() {
+            speech_detected |= gate.push(&enhanced).started;
+        }
+    }
+    let (filter_backend, filter_input_percent, filter_reference_percent) =
+        if let Some(probe) = probe {
+            let (backend, input, reference, _) = probe.snapshot();
+            (
+                backend.to_owned(),
+                (backend == "software").then_some(input),
+                (backend == "software").then_some(reference),
+            )
+        } else {
+            (String::new(), None, None)
+        };
+    Ok(MicrophoneTestResult {
+        captured_ms: sample_count * 1000 / SAMPLE_RATE as u64,
+        max_rms_percent: (max_rms / 32768.0 * 100.0 * 100.0).round() / 100.0,
+        enhanced_rms_percent: (enhanced_max_rms / 32768.0 * 100.0 * 100.0).round() / 100.0,
+        speech_detected,
+        filter_backend,
+        filter_input_percent,
+        filter_reference_percent,
+    })
+}
+
+#[cfg(not(windows))]
+pub(crate) fn test_device(
+    _device_id: &str,
+    _playback_filter: bool,
+    _output_device: &str,
+) -> Result<MicrophoneTestResult> {
+    anyhow::bail!("麦克风测试仅支持 Windows")
+}
+
 #[cfg(windows)]
 pub(crate) fn list_devices() -> Result<Vec<AudioInputDevice>> {
     wasapi::initialize_mta()

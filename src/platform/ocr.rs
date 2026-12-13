@@ -21,6 +21,20 @@ pub(crate) struct CaptureRegion {
     pub(crate) height: u32,
 }
 
+#[derive(Clone, Debug, serde::Serialize)]
+pub(crate) struct OcrLine {
+    pub(crate) text: String,
+    pub(crate) x: f32,
+    pub(crate) y: f32,
+    pub(crate) width: f32,
+    pub(crate) height: f32,
+}
+
+pub(crate) struct RecognizedText {
+    pub(crate) text: String,
+    pub(crate) lines: Vec<OcrLine>,
+}
+
 /// 框选开始前取得的屏幕快照；预览和识别共用同一份像素。
 pub(crate) struct CapturedScreen {
     pub(crate) monitor: MonitorBounds,
@@ -148,7 +162,7 @@ pub(crate) fn recognize_selection(
     region: CaptureRegion,
     source: &str,
     target: &str,
-) -> Result<String> {
+) -> Result<RecognizedText> {
     use image::{ColorType, ImageEncoder, codecs::png::PngEncoder};
     use std::{
         io::Write,
@@ -196,7 +210,85 @@ pub(crate) fn recognize_selection(
     if text.is_empty() {
         bail!("所选区域未识别到文字，请尝试框选更清晰的区域");
     }
-    Ok(text)
+    // A second TSV pass supplies line positions without changing the plain-text
+    // result used for copying. If its line count differs, use a single block.
+    let lines = if text.lines().count() > 1 {
+        let mut child = Command::new(&executable)
+            .args(["stdin", "stdout", "-l", language, "--psm", psm, "tsv"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+        if let Ok(ref mut child) = child {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(&png);
+            }
+        }
+        child
+            .ok()
+            .and_then(|child| child.wait_with_output().ok())
+            .filter(|output| output.status.success())
+            .map(|output| parse_tsv_lines(&String::from_utf8_lossy(&output.stdout), &text, region))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    Ok(RecognizedText { text, lines })
+}
+
+fn parse_tsv_lines(tsv: &str, original: &str, region: CaptureRegion) -> Vec<OcrLine> {
+    use std::collections::BTreeMap;
+    let mut boxes: BTreeMap<(u32, u32, u32, u32), (f32, f32, f32, f32)> = BTreeMap::new();
+    for row in tsv.lines().skip(1) {
+        let fields: Vec<_> = row.splitn(12, '\t').collect();
+        if fields.len() < 12 || fields[0] != "4" {
+            continue;
+        }
+        let parsed = (|| {
+            Some((
+                fields[1].parse::<u32>().ok()?,
+                fields[2].parse::<u32>().ok()?,
+                fields[3].parse::<u32>().ok()?,
+                fields[4].parse::<u32>().ok()?,
+                fields[6].parse::<f32>().ok()?,
+                fields[7].parse::<f32>().ok()?,
+                fields[8].parse::<f32>().ok()?,
+                fields[9].parse::<f32>().ok()?,
+            ))
+        })();
+        if let Some((page, block, paragraph, line, x, y, width, height)) = parsed
+            && width > 0.0
+            && height > 0.0
+        {
+            boxes.insert((page, block, paragraph, line), (x, y, width, height));
+        }
+    }
+    let text_lines: Vec<_> = original
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    if boxes.len() != text_lines.len() || boxes.is_empty() || boxes.len() > 80 {
+        return Vec::new();
+    }
+    let padded = region.width <= 2048 && region.height <= 2048;
+    let border = if padded { 10.0 } else { 0.0 };
+    let scale = if padded && region.height < 24 {
+        2.0
+    } else {
+        1.0
+    };
+    boxes
+        .into_values()
+        .zip(text_lines)
+        .map(|((x, y, width, height), text)| OcrLine {
+            text: text.to_string(),
+            x: ((x - border) / scale).clamp(0.0, region.width as f32),
+            y: ((y - border) / scale).clamp(0.0, region.height as f32),
+            width: (width / scale).clamp(0.0, region.width as f32),
+            height: (height / scale).clamp(0.0, region.height as f32),
+        })
+        .collect()
 }
 
 /// Tesseract 4/5 对浅底深字更稳；只对小选区做轻量处理，避免大图膨胀。
@@ -292,7 +384,7 @@ pub(crate) fn recognize_selection(
     _region: CaptureRegion,
     _source: &str,
     _target: &str,
-) -> Result<String> {
+) -> Result<RecognizedText> {
     bail!("屏幕 OCR 目前仅支持 Windows")
 }
 
@@ -600,8 +692,27 @@ fn capture_rgb(region: CaptureRegion) -> Result<Vec<u8>> {
 mod tests {
     use super::{
         CaptureRegion, CapturedScreen, MonitorBounds, choose_language, page_segmentation_mode,
-        prepare_ocr_image, selected_region, tesseract_language,
+        parse_tsv_lines, prepare_ocr_image, selected_region, tesseract_language,
     };
+
+    #[test]
+    fn tsv_lines_keep_source_order_and_remove_preprocessing_border() {
+        let tsv = "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n\
+4\t1\t1\t1\t1\t0\t20\t30\t80\t18\t-1\t\n\
+4\t1\t1\t1\t2\t0\t20\t65\t90\t18\t-1\t\n";
+        let region = CaptureRegion {
+            x: 0,
+            y: 0,
+            width: 200,
+            height: 100,
+        };
+        let lines = parse_tsv_lines(tsv, "第一行\n第二行", region);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].text, "第一行");
+        assert_eq!((lines[0].x, lines[0].y), (10.0, 20.0));
+        assert_eq!(lines[1].y, 55.0);
+        assert!(parse_tsv_lines(tsv, "只有一行", region).is_empty());
+    }
 
     #[test]
     fn crops_from_original_snapshot_instead_of_new_screen_capture() {

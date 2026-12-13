@@ -4,6 +4,8 @@
 //! 约 0.6 秒静音后自动提交；保持输入时继续收集下一句。
 
 use crate::i18n::{self, tr};
+#[cfg(windows)]
+use crate::platform::voice_gain::VoiceGain;
 use crate::platform::voice_metrics::VoiceTrace;
 use crate::platform::{
     streaming_asr, voice_aec, voice_identity, voice_path_compat, voice_software_aec,
@@ -185,6 +187,7 @@ pub(crate) fn start(
     owner_filter: bool,
     playback_filter: bool,
     input_device: &str,
+    output_device: &str,
 ) -> Result<VoiceSession> {
     start_with_idle_timeout(
         keep_input,
@@ -196,6 +199,7 @@ pub(crate) fn start(
         owner_filter,
         playback_filter,
         input_device,
+        output_device,
         Duration::from_secs(15),
     )
 }
@@ -210,6 +214,7 @@ pub(crate) fn start_with_idle_timeout(
     owner_filter: bool,
     playback_filter: bool,
     input_device: &str,
+    output_device: &str,
     no_speech_timeout: Duration,
 ) -> Result<VoiceSession> {
     start_with_source(
@@ -223,7 +228,7 @@ pub(crate) fn start_with_idle_timeout(
         playback_filter,
         input_device,
         false,
-        None,
+        Some(output_device),
         no_speech_timeout,
     )
 }
@@ -409,6 +414,7 @@ fn start_with_source(
                     keep_input,
                     recorder_trace,
                     &input_device,
+                    &playback_device,
                 )
             } else {
                 record_microphone(
@@ -425,19 +431,31 @@ fn start_with_source(
         } else {
             SpeechGate::new(silence_seconds, !push_to_talk)
         };
+        #[cfg(windows)]
+        let mut gain = (!system_playback).then(VoiceGain::new);
         let mut auto_stopped = false;
         let mut heard_speech = false;
+        let mut no_speech_timed_out = false;
         let mut utterance_id = 0;
         let mut pending_short: Option<(CompletedSegment, Instant)> = None;
         let started_at = Instant::now();
         loop {
             if !keep_input && !heard_speech && started_at.elapsed() >= no_speech_timeout {
                 worker_stop.store(true, Ordering::Release);
+                no_speech_timed_out = true;
                 worker_trace.record(0, "no_speech_timeout", None, "timeout");
                 break;
             }
             match audio_receiver.recv_timeout(Duration::from_millis(50)) {
                 Ok(chunk) => {
+                    #[cfg(windows)]
+                    let chunk = match &mut gain {
+                        Some(processor) => processor.process(chunk),
+                        None => chunk,
+                    };
+                    if chunk.is_empty() {
+                        continue;
+                    }
                     let update = gate.push(&chunk);
                     if update.started {
                         heard_speech = true;
@@ -563,7 +581,10 @@ fn start_with_source(
             None,
             if completed.is_ok() { "ok" } else { "error" },
         );
-        let _ = sender.send(VoiceEvent::Stopped(completed.err()));
+        let reason = completed.err().or_else(|| {
+            no_speech_timed_out.then(|| "未检测到说话声，请在设置中测试麦克风设备".to_string())
+        });
+        let _ = sender.send(VoiceEvent::Stopped(reason));
     });
     Ok(VoiceSession {
         stop,
@@ -644,7 +665,7 @@ pub(crate) struct SpeechGate {
 }
 
 pub(crate) struct GateUpdate {
-    started: bool,
+    pub(crate) started: bool,
     pub(crate) completed: Option<CompletedSegment>,
 }
 
@@ -722,8 +743,8 @@ impl SpeechGate {
             }
             let threshold = self.playback_start_threshold.unwrap_or_else(|| {
                 (self.noise_floor * 1.35)
-                    .max(self.noise_floor + 120.0)
-                    .max(240.0)
+                    .max(self.noise_floor + 40.0)
+                    .max(100.0)
             });
             if rms >= threshold {
                 self.candidate_frames = self.candidate_frames.saturating_add(1);
@@ -758,7 +779,7 @@ impl SpeechGate {
             // but limit how far one speech peak can raise it.
             (self.noise_floor * 1.2)
                 .max((self.speech_peak * 0.4).min(900.0))
-                .max(240.0)
+                .max(100.0)
         };
         if rms < silence_threshold {
             self.silent_samples += chunk.len();
@@ -1153,8 +1174,10 @@ pub(crate) fn record_microphone(
     trace: VoiceTrace,
     device_id: &str,
 ) -> Result<()> {
-    // Keep the old waveIn path as a fallback for devices without WASAPI format conversion.
-    match crate::platform::voice_input::record(
+    // waveIn was the capture path before selectable microphones were added. Some
+    // Bluetooth devices report a live but nearly silent WASAPI stream, so an
+    // error-only fallback never reaches the working legacy path.
+    match record_microphone_wavein(
         Arc::clone(&stop),
         sender.clone(),
         keep_input,
@@ -1162,13 +1185,57 @@ pub(crate) fn record_microphone(
         device_id,
     ) {
         Ok(()) => Ok(()),
-        Err(error) if device_id.is_empty() && !stop.load(Ordering::Acquire) => {
-            trace.record(0, "microphone_wasapi", None, "legacy_fallback");
-            record_microphone_wavein(stop, sender, keep_input, trace)
-                .with_context(|| format!("Windows 音频采集失败（{error:#}），旧版录音也不可用"))
+        Err(error) if !stop.load(Ordering::Acquire) => {
+            trace.record(0, "microphone_wavein", None, "wasapi_fallback");
+            crate::platform::voice_input::record(stop, sender, keep_input, trace, device_id)
+                .with_context(|| format!("旧版录音不可用（{error:#}），WASAPI 录音也失败"))
         }
         Err(error) => Err(error),
     }
+}
+
+#[cfg(windows)]
+fn wavein_device_id(endpoint_id: &str) -> Result<u32> {
+    use windows_sys::Win32::Media::Audio::{waveInGetNumDevs, waveInMessage};
+    use windows_sys::Win32::Media::Multimedia::{
+        DRV_QUERYFUNCTIONINSTANCEID, DRV_QUERYFUNCTIONINSTANCEIDSIZE,
+    };
+
+    for index in 0..unsafe { waveInGetNumDevs() } {
+        let device = index as usize as windows_sys::Win32::Media::Audio::HWAVEIN;
+        let mut byte_count = 0_u32;
+        let code = unsafe {
+            waveInMessage(
+                device,
+                DRV_QUERYFUNCTIONINSTANCEIDSIZE,
+                (&mut byte_count as *mut u32) as usize,
+                0,
+            )
+        };
+        if code != 0 || byte_count < 2 || byte_count % 2 != 0 {
+            continue;
+        }
+        let mut wide = vec![0_u16; byte_count as usize / 2];
+        let code = unsafe {
+            waveInMessage(
+                device,
+                DRV_QUERYFUNCTIONINSTANCEID,
+                wide.as_mut_ptr() as usize,
+                byte_count as usize,
+            )
+        };
+        if code != 0 {
+            continue;
+        }
+        let end = wide
+            .iter()
+            .position(|&unit| unit == 0)
+            .unwrap_or(wide.len());
+        if String::from_utf16_lossy(&wide[..end]).eq_ignore_ascii_case(endpoint_id) {
+            return Ok(index);
+        }
+    }
+    bail!("所选麦克风没有对应的旧版录音设备")
 }
 
 #[cfg(windows)]
@@ -1177,6 +1244,7 @@ fn record_microphone_wavein(
     sender: mpsc::Sender<Vec<i16>>,
     keep_input: bool,
     trace: VoiceTrace,
+    device_id: &str,
 ) -> Result<()> {
     use windows_sys::Win32::Media::Audio::{
         CALLBACK_NULL, HWAVEIN, WAVE_FORMAT_PCM, WAVE_MAPPER, WAVEFORMATEX, WAVEHDR, WHDR_DONE,
@@ -1196,7 +1264,12 @@ fn record_microphone_wavein(
     };
     let open_started = Instant::now();
     let mut handle: HWAVEIN = std::ptr::null_mut();
-    let open = unsafe { waveInOpen(&mut handle, WAVE_MAPPER, &format, 0, 0, CALLBACK_NULL) };
+    let legacy_device = if device_id.is_empty() {
+        WAVE_MAPPER
+    } else {
+        wavein_device_id(device_id)?
+    };
+    let open = unsafe { waveInOpen(&mut handle, legacy_device, &format, 0, 0, CALLBACK_NULL) };
     if open != 0 {
         trace.record(0, "microphone_open", Some(open_started.elapsed()), "error");
         bail!("无法打开麦克风（Windows 错误 {open}），请检查麦克风权限与输入设备");
@@ -1473,6 +1546,22 @@ mod tests {
         assert_eq!(completed.reason, "silence");
         assert!(!gate.push(&speech).started);
         assert!(gate.push(&speech).started);
+    }
+
+    #[test]
+    fn quiet_microphone_speech_starts_without_treating_steady_noise_as_speech() {
+        let mut gate = SpeechGate::new(0.6, true);
+        let noise = vec![20_i16; SAMPLE_RATE / 10];
+        let speech = vec![150_i16; SAMPLE_RATE / 10];
+        for _ in 0..6 {
+            assert!(!gate.push(&noise).started);
+        }
+        assert!(!gate.push(&speech).started);
+        assert!(gate.push(&speech).started);
+        for _ in 0..5 {
+            assert!(gate.push(&noise).completed.is_none());
+        }
+        assert!(gate.push(&noise).completed.is_some());
     }
 
     #[test]

@@ -134,6 +134,8 @@ struct WebRect {
 struct OcrResult {
     original: String,
     translation: String,
+    lines: Vec<ocr::OcrLine>,
+    translations: Vec<String>,
     status: String,
     show_original: bool,
 }
@@ -223,6 +225,20 @@ async fn list_audio_input_devices()
         .await
         .map_err(error)?
         .map_err(error)
+}
+
+#[tauri::command]
+async fn test_microphone(
+    device_id: String,
+    playback_filter: bool,
+    output_device: String,
+) -> Result<crate::platform::voice_input::MicrophoneTestResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::platform::voice_input::test_device(&device_id, playback_filter, &output_device)
+    })
+    .await
+    .map_err(error)?
+    .map_err(error)
 }
 
 #[tauri::command]
@@ -955,6 +971,7 @@ pub(crate) fn run() -> anyhow::Result<()> {
             list_windows_tts_voices,
             list_audio_output_devices,
             list_audio_input_devices,
+            test_microphone,
             synthesize_piper,
             synthesize_windows,
             set_mic_tts_enabled,

@@ -267,12 +267,14 @@ fn split_turns(samples: &[i16]) -> Vec<(usize, usize)> {
 pub(crate) fn start_enrollment(
     playback_filter: bool,
     device_id: &str,
+    output_device: &str,
 ) -> Result<Receiver<EnrollmentEvent>> {
     let model = require_model()?;
     let device_id = device_id.to_owned();
+    let output_device = output_device.to_owned();
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {
-        let result = enroll(model, playback_filter, &device_id, &sender);
+        let result = enroll(model, playback_filter, &device_id, &output_device, &sender);
         let _ = sender.send(EnrollmentEvent::Finished(result));
     });
     Ok(receiver)
@@ -283,6 +285,7 @@ fn enroll(
     model: std::path::PathBuf,
     playback_filter: bool,
     device_id: &str,
+    output_device: &str,
     events: &mpsc::Sender<EnrollmentEvent>,
 ) -> Result<()> {
     let trace = VoiceTrace::new("speaker_enrollment")?;
@@ -290,19 +293,32 @@ fn enroll(
     let worker_stop = Arc::clone(&stop);
     let (audio_tx, audio_rx) = mpsc::channel();
     let device_id = device_id.to_owned();
+    let output_device = output_device.to_owned();
     let worker = std::thread::spawn(move || {
         if playback_filter {
-            voice_aec::record(worker_stop, audio_tx, true, trace, &device_id)
+            voice_aec::record(
+                worker_stop,
+                audio_tx,
+                true,
+                trace,
+                &device_id,
+                &output_device,
+            )
         } else {
             voice::record_microphone(worker_stop, audio_tx, true, trace, &device_id)
         }
     });
     let mut gate = SpeechGate::new(0.7, true);
+    let mut gain = crate::platform::voice_gain::VoiceGain::new();
     let mut segments = Vec::with_capacity(REQUIRED_SAMPLES);
     let started = Instant::now();
     while started.elapsed() < Duration::from_secs(40) && segments.len() < REQUIRED_SAMPLES {
         match audio_rx.recv_timeout(Duration::from_millis(150)) {
             Ok(chunk) => {
+                let chunk = gain.process(chunk);
+                if chunk.is_empty() {
+                    continue;
+                }
                 if let Some(segment) = gate.push(&chunk).completed {
                     if segment.samples.len() >= SAMPLE_RATE * 3 / 2 {
                         segments.push(segment.samples);
@@ -351,6 +367,7 @@ fn enroll(
 pub(crate) fn start_enrollment(
     _playback_filter: bool,
     _device_id: &str,
+    _output_device: &str,
 ) -> Result<Receiver<EnrollmentEvent>> {
     bail!("声纹注册仅支持 Windows")
 }

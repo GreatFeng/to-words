@@ -2,10 +2,10 @@
 
 #[cfg(windows)]
 use windows_sys::Win32::{
-    Foundation::POINT,
+    Foundation::{POINT, RECT},
     Graphics::Gdi::{
         GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITORINFO,
-        MonitorFromPoint, MonitorFromWindow,
+        MonitorFromPoint, MonitorFromRect, MonitorFromWindow,
     },
     UI::WindowsAndMessaging::{GetCursorPos, GetForegroundWindow},
 };
@@ -85,6 +85,53 @@ pub(crate) fn subtitle_bounds(desired_width: u32, height: u32) -> Option<(i32, i
         let y = (work.bottom - height as i32 - 80).max(work.top);
         Some((x, y, width))
     }
+}
+
+/// Keep a previously saved subtitle window on screen after monitor layout changes
+/// or when a settings database is copied to another computer.
+#[cfg(windows)]
+pub(crate) fn restored_subtitle_bounds(
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+) -> Option<(i32, i32, u32, u32)> {
+    unsafe {
+        let rectangle = RECT {
+            left: x,
+            top: y,
+            right: x.saturating_add(width.min(i32::MAX as u32) as i32),
+            bottom: y.saturating_add(height.min(i32::MAX as u32) as i32),
+        };
+        let monitor = MonitorFromRect(&rectangle, MONITOR_DEFAULTTONULL);
+        if monitor.is_null() {
+            return None;
+        }
+        let mut info: MONITORINFO = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(monitor, &mut info) == 0 {
+            return None;
+        }
+        let work = info.rcWork;
+        let width = width.min((work.right - work.left).max(1) as u32);
+        let height = height.min((work.bottom - work.top).max(1) as u32);
+        Some((
+            x.clamp(work.left, work.right - width as i32),
+            y.clamp(work.top, work.bottom - height as i32),
+            width,
+            height,
+        ))
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn restored_subtitle_bounds(
+    _x: i32,
+    _y: i32,
+    _width: u32,
+    _height: u32,
+) -> Option<(i32, i32, u32, u32)> {
+    None
 }
 
 #[cfg(not(windows))]

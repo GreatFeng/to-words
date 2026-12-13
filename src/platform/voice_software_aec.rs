@@ -9,6 +9,7 @@ use std::sync::mpsc::{self, Sender};
 use std::time::Duration;
 
 use crate::platform::voice::{self, SAMPLE_RATE};
+use crate::platform::voice_aec::FilterProbe;
 use crate::platform::voice_metrics::VoiceTrace;
 
 const FRAME_SAMPLES: usize = SAMPLE_RATE / 100;
@@ -21,20 +22,16 @@ pub(crate) fn record(
     keep_input: bool,
     trace: VoiceTrace,
     device_id: &str,
+    output_device: &str,
+    probe: Option<Arc<FilterProbe>>,
 ) -> Result<()> {
-    use sonora::config::{EchoCanceller, NoiseSuppression, NoiseSuppressionLevel};
+    use sonora::config::EchoCanceller;
     use sonora::{AudioProcessing, Config, StreamConfig};
 
     let config = StreamConfig::new(SAMPLE_RATE as u32, 1);
     let mut processor = AudioProcessing::builder()
         .config(Config {
             echo_canceller: Some(EchoCanceller::default()),
-            // Residual speaker audio after AEC can otherwise be recognized as
-            // another utterance, especially around the end of a TTS clip.
-            noise_suppression: Some(NoiseSuppression {
-                level: NoiseSuppressionLevel::Low,
-                ..Default::default()
-            }),
             ..Default::default()
         })
         .capture_config(config)
@@ -44,19 +41,6 @@ pub(crate) fn record(
         .set_stream_delay_ms(50)
         .map_err(|error| anyhow::anyhow!("软件回声消除延迟设置失败：{error}"))?;
 
-    let (render_tx, render_rx) = mpsc::channel();
-    let (ready_tx, ready_rx) = mpsc::channel();
-    let render_stop = Arc::clone(&stop);
-    let render_worker = std::thread::spawn(move || loopback(render_stop, render_tx, ready_tx, ""));
-    let readiness = ready_rx
-        .recv_timeout(Duration::from_secs(4))
-        .context("无法启动系统播放声音回采");
-    if let Err(error) = readiness.and_then(|result| result) {
-        stop.store(true, Ordering::Release);
-        let _ = render_worker.join();
-        return Err(error);
-    }
-
     let (mic_tx, mic_rx) = mpsc::channel();
     let mic_stop = Arc::clone(&stop);
     let mic_trace = trace.clone();
@@ -64,6 +48,39 @@ pub(crate) fn record(
     let mic_worker = std::thread::spawn(move || {
         voice::record_microphone(mic_stop, mic_tx, keep_input, mic_trace, &device_id)
     });
+    // Opening a Bluetooth microphone can switch the headset from stereo to
+    // hands-free mode and change the default render endpoint. Wait until the
+    // microphone really starts before selecting the playback reference.
+    let first_chunk = match mic_rx.recv_timeout(Duration::from_secs(4)) {
+        Ok(chunk) => chunk,
+        Err(error) => {
+            stop.store(true, Ordering::Release);
+            mic_worker
+                .join()
+                .map_err(|_| anyhow::anyhow!("麦克风线程意外退出"))??;
+            return Err(error).context("麦克风未提供音频数据");
+        }
+    };
+    if let Some(probe) = &probe {
+        probe.software();
+        probe.microphone(pcm_rms(&first_chunk));
+    }
+
+    let (render_tx, render_rx) = mpsc::channel();
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let render_stop = Arc::clone(&stop);
+    let output_device = output_device.to_owned();
+    let render_worker =
+        std::thread::spawn(move || loopback(render_stop, render_tx, ready_tx, &output_device));
+    let readiness = ready_rx
+        .recv_timeout(Duration::from_secs(4))
+        .context("无法启动系统播放声音回采");
+    if let Err(error) = readiness.and_then(|result| result) {
+        stop.store(true, Ordering::Release);
+        let _ = render_worker.join();
+        let _ = mic_worker.join();
+        return Err(error);
+    }
     trace.record(0, "software_aec_ready", None, "ok");
 
     let mut render_queue = VecDeque::<f32>::new();
@@ -72,6 +89,14 @@ pub(crate) fn record(
     let mut capture_frame = [0.0_f32; FRAME_SAMPLES];
     let mut output_frame = [0.0_f32; FRAME_SAMPLES];
     let mut ignored_render = [0.0_f32; FRAME_SAMPLES];
+    let mut microphone_gain = crate::platform::voice_gain::VoiceGain::new();
+    capture_queue.extend(
+        microphone_gain
+            .process(first_chunk)
+            .into_iter()
+            .map(pcm_to_float),
+    );
+    let mut bypassed_suppression = false;
     let outcome = (|| -> Result<()> {
         loop {
             while let Ok(chunk) = render_rx.try_recv() {
@@ -85,7 +110,13 @@ pub(crate) fn record(
             }
             match mic_rx.recv_timeout(Duration::from_millis(40)) {
                 Ok(chunk) => {
-                    capture_queue.extend(chunk.into_iter().map(pcm_to_float));
+                    if let Some(probe) = &probe {
+                        probe.microphone(pcm_rms(&chunk));
+                    }
+                    // Low-level Bluetooth speech can be classified as noise by
+                    // AEC before the outer voice gain has a chance to raise it.
+                    capture_queue
+                        .extend(microphone_gain.process(chunk).into_iter().map(pcm_to_float));
                     let mut processed = Vec::new();
                     while capture_queue.len() >= FRAME_SAMPLES {
                         for sample in &mut capture_frame {
@@ -100,7 +131,30 @@ pub(crate) fn record(
                         processor
                             .process_capture_f32(&[&capture_frame], &mut [&mut output_frame])
                             .map_err(|error| anyhow::anyhow!("软件回声消除失败：{error}"))?;
-                        processed.extend(output_frame.iter().copied().map(float_to_pcm));
+                        let rms = |frame: &[f32; FRAME_SAMPLES]| {
+                            (frame.iter().map(|sample| sample * sample).sum::<f32>()
+                                / FRAME_SAMPLES as f32)
+                                .sqrt()
+                        };
+                        let capture_level = rms(&capture_frame);
+                        let render_level = rms(&render_frame);
+                        let output_level = rms(&output_frame);
+                        if let Some(probe) = &probe {
+                            probe.reference(render_level);
+                            probe.filtered(output_level);
+                        }
+                        if render_level < 0.002
+                            && capture_level > 0.0005
+                            && output_level < capture_level * 0.2
+                        {
+                            if !bypassed_suppression {
+                                trace.record(0, "software_aec", None, "quiet_render_bypass");
+                                bypassed_suppression = true;
+                            }
+                            processed.extend(capture_frame.iter().copied().map(float_to_pcm));
+                        } else {
+                            processed.extend(output_frame.iter().copied().map(float_to_pcm));
+                        }
                     }
                     if !processed.is_empty() && sender.send(processed).is_err() {
                         break;
@@ -125,6 +179,14 @@ pub(crate) fn record(
 
 fn pcm_to_float(sample: i16) -> f32 {
     sample as f32 / 32768.0
+}
+fn pcm_rms(samples: &[i16]) -> f32 {
+    (samples
+        .iter()
+        .map(|&sample| (sample as f64 / 32768.0).powi(2))
+        .sum::<f64>()
+        / samples.len().max(1) as f64)
+        .sqrt() as f32
 }
 fn float_to_pcm(sample: f32) -> i16 {
     (sample.clamp(-1.0, 1.0) * 32767.0).round() as i16

@@ -3,12 +3,65 @@
 
 use anyhow::{Context, Result};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 use crate::platform::voice_metrics::VoiceTrace;
 use crate::platform::voice_software_aec;
+
+/// Level-only diagnostics for the filtered microphone test. No audio is stored.
+#[derive(Default)]
+pub(crate) struct FilterProbe {
+    mode: AtomicU8,
+    microphone_level: AtomicU32,
+    reference_level: AtomicU32,
+    filtered_level: AtomicU32,
+}
+
+impl FilterProbe {
+    pub(crate) fn hardware(&self) {
+        self.mode.store(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn software(&self) {
+        self.mode.store(2, Ordering::Relaxed);
+    }
+
+    pub(crate) fn microphone(&self, rms: f32) {
+        self.microphone_level
+            .fetch_max(rms_to_units(rms), Ordering::Relaxed);
+    }
+
+    pub(crate) fn reference(&self, rms: f32) {
+        self.reference_level
+            .fetch_max(rms_to_units(rms), Ordering::Relaxed);
+    }
+
+    pub(crate) fn filtered(&self, rms: f32) {
+        self.filtered_level
+            .fetch_max(rms_to_units(rms), Ordering::Relaxed);
+    }
+
+    pub(crate) fn snapshot(&self) -> (&'static str, f32, f32, f32) {
+        let backend = match self.mode.load(Ordering::Relaxed) {
+            1 => "hardware",
+            2 => "software",
+            _ => "unknown",
+        };
+        (
+            backend,
+            self.microphone_level.load(Ordering::Relaxed) as f32 / 100.0,
+            self.reference_level.load(Ordering::Relaxed) as f32 / 100.0,
+            self.filtered_level.load(Ordering::Relaxed) as f32 / 100.0,
+        )
+    }
+}
+
+fn rms_to_units(rms: f32) -> u32 {
+    // Normalized PCM: 1.0 means 100%, so units are 0.01%.
+    (rms.max(0.0) * 10_000.0).round() as u32
+}
 
 #[cfg(windows)]
 pub(crate) fn record(
@@ -17,6 +70,28 @@ pub(crate) fn record(
     keep_input: bool,
     trace: VoiceTrace,
     device_id: &str,
+    output_device: &str,
+) -> Result<()> {
+    record_with_probe(
+        stop,
+        sender,
+        keep_input,
+        trace,
+        device_id,
+        output_device,
+        None,
+    )
+}
+
+#[cfg(windows)]
+pub(crate) fn record_with_probe(
+    stop: Arc<AtomicBool>,
+    sender: Sender<Vec<i16>>,
+    keep_input: bool,
+    trace: VoiceTrace,
+    device_id: &str,
+    output_device: &str,
+    probe: Option<Arc<FilterProbe>>,
 ) -> Result<()> {
     match record_hardware(
         Arc::clone(&stop),
@@ -24,13 +99,25 @@ pub(crate) fn record(
         keep_input,
         trace.clone(),
         device_id,
+        output_device,
+        probe.clone(),
     ) {
         Ok(()) => Ok(()),
         Err(hardware_error) if !stop.load(Ordering::Acquire) => {
+            eprintln!("硬件回声消除无法采集到可用语音，切换软件消除：{hardware_error:#}");
             trace.record(0, "hardware_aec", None, "software_fallback");
-            voice_software_aec::record(stop, sender, keep_input, trace, device_id).with_context(
-                || format!("硬件回声消除不可用（{hardware_error:#}），软件消除也无法启动"),
+            voice_software_aec::record(
+                stop,
+                sender,
+                keep_input,
+                trace,
+                device_id,
+                output_device,
+                probe,
             )
+            .with_context(|| {
+                format!("硬件回声消除不可用（{hardware_error:#}），软件消除也无法启动")
+            })
         }
         Err(error) => Err(error),
     }
@@ -43,6 +130,8 @@ fn record_hardware(
     keep_input: bool,
     trace: VoiceTrace,
     device_id: &str,
+    output_device: &str,
+    probe: Option<Arc<FilterProbe>>,
 ) -> Result<()> {
     use wasapi::{
         AudioClientProperties, DeviceEnumerator, Direction, SampleType, StreamCategory, StreamMode,
@@ -75,9 +164,15 @@ fn record_hardware(
     if !matches!(client.is_aec_supported(), Ok(true)) {
         anyhow::bail!("当前通信麦克风不支持硬件 AEC");
     }
-    let output = devices
-        .get_default_device(&Direction::Render)
-        .context("没有默认播放设备")?;
+    let output = if output_device.is_empty() {
+        devices
+            .get_default_device(&Direction::Render)
+            .context("没有默认播放设备")?
+    } else {
+        devices
+            .get_device(output_device)
+            .context("所选的系统声音播放设备不可用")?
+    };
     client
         .get_aec_control()?
         .set_echo_cancellation_render_endpoint(Some(output.get_id()?))
@@ -86,8 +181,12 @@ fn record_hardware(
     let capture = client.get_audiocaptureclient()?;
     let mut buffer = vec![0_u8; client.get_buffer_size()? as usize * 4];
     client.start_stream().context("无法开始回声消除录音")?;
+    if let Some(probe) = &probe {
+        probe.hardware();
+    }
     trace.record(0, "microphone_ready", None, "aec");
     let started = Instant::now();
+    let mut strongest_rms = 0.0_f32;
     let outcome = (|| -> Result<()> {
         while !stop.load(Ordering::Acquire) {
             if !keep_input && started.elapsed() >= Duration::from_secs(90) {
@@ -109,10 +208,29 @@ fn record_hardware(
                 let samples = buffer[..frames as usize * 2]
                     .chunks_exact(2)
                     .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
-                    .collect();
+                    .collect::<Vec<_>>();
+                let mean_square = samples
+                    .iter()
+                    .map(|&sample| (sample as f64).powi(2))
+                    .sum::<f64>()
+                    / samples.len().max(1) as f64;
+                strongest_rms = strongest_rms.max(mean_square.sqrt() as f32);
+                if let Some(probe) = &probe {
+                    probe.filtered(mean_square.sqrt() as f32 / 32768.0);
+                }
                 if sender.send(samples).is_err() {
                     break;
                 }
+            }
+            // A Bluetooth endpoint can start successfully yet deliver silence.
+            // The ordinary microphone path uses waveIn first for this reason.
+            // Give the communications effect time to initialize, then switch
+            // to software AEC if it has never produced a usable level.
+            if started.elapsed() >= Duration::from_secs(2)
+                && strongest_rms < 50.0
+                && !stop.load(Ordering::Acquire)
+            {
+                anyhow::bail!("硬件回声消除持续输出近乎静音的音频");
             }
         }
         Ok(())
@@ -128,6 +246,7 @@ pub(crate) fn record(
     _keep_input: bool,
     _trace: VoiceTrace,
     _device_id: &str,
+    _output_device: &str,
 ) -> Result<()> {
     anyhow::bail!("回声消除仅支持 Windows")
 }

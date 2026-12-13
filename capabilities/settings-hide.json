@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "settings-hide",
+  "description": "允许设置窗口在保存待处理修改后通过 Esc 隐藏。",
+  "windows": ["settings"],
+  "permissions": ["core:window:allow-hide"]
+}
