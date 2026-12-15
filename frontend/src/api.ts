@@ -44,6 +44,8 @@ export type UiConfig = {
   system_audio_device: string;
   system_audio_source: AudioSource;
   system_audio_language: string;
+  system_audio_silence_seconds: number;
+  system_audio_max_segment_seconds: number;
   subtitle_font_size: number;
   subtitle_bounds: SubtitleBounds | null;
   voice_silence_seconds: number;

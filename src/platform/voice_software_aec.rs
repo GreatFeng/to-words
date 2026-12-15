@@ -443,7 +443,9 @@ mod tests {
         );
         let mut samples = 0_usize;
         let mut nonzero = 0_usize;
-        let mut gate = crate::platform::voice::SpeechGate::new_playback(0.6);
+        let mut gate = crate::platform::voice::SpeechGate::new_playback(
+            crate::platform::voice::PlaybackTiming::new(0.8, 5.0),
+        );
         let mut completed = false;
         for chunk in receiver.try_iter() {
             samples += chunk.len();

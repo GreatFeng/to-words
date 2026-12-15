@@ -15,9 +15,9 @@ use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub(crate) const SAMPLE_RATE: usize = 16_000;
@@ -223,7 +223,7 @@ pub(crate) fn start_with_idle_timeout(
         language,
         backend,
         strict_language,
-        silence_seconds,
+        SpeechGate::new(silence_seconds, !push_to_talk),
         owner_filter,
         playback_filter,
         input_device,
@@ -239,9 +239,24 @@ pub(crate) enum Playback {
     Tab(Receiver<Vec<i16>>),
 }
 
+/// Shared by the subtitle controller and capture worker. Snapshot both
+/// thresholds together at speech onset without restarting the capture device.
+#[derive(Clone)]
+pub(crate) struct PlaybackTiming(Arc<Mutex<(f32, f32)>>);
+
+impl PlaybackTiming {
+    pub(crate) fn new(pause: f32, limit: f32) -> Self {
+        Self(Arc::new(Mutex::new((pause, limit))))
+    }
+
+    pub(crate) fn update(&self, pause: f32, limit: f32) {
+        *self.0.lock().unwrap() = (pause, limit);
+    }
+}
+
 pub(crate) fn start_playback(
     backend: &str,
-    silence_seconds: f32,
+    timing: PlaybackTiming,
     playback: Playback,
     language: &str,
 ) -> Result<VoiceSession> {
@@ -251,7 +266,7 @@ pub(crate) fn start_playback(
         language,
         backend,
         None,
-        silence_seconds,
+        SpeechGate::new_playback(timing),
         false,
         false,
         "",
@@ -267,7 +282,7 @@ fn start_with_source(
     language: &str,
     backend: &str,
     strict_language: Option<&str>,
-    silence_seconds: f32,
+    mut gate: SpeechGate,
     owner_filter: bool,
     playback_filter: bool,
     input_device: &str,
@@ -478,11 +493,6 @@ fn start_with_source(
                 )
             }
         });
-        let mut gate = if system_playback {
-            SpeechGate::new_playback(silence_seconds)
-        } else {
-            SpeechGate::new(silence_seconds, !push_to_talk)
-        };
         #[cfg(windows)]
         let mut gain = (!system_playback).then(VoiceGain::new);
         let mut auto_stopped = false;
@@ -543,10 +553,9 @@ fn start_with_source(
                     {
                         let _ = tx.send(StreamCommand::Audio(utterance_id, chunk));
                     }
-                    if gate.active
-                        && gate.silent_samples == 0
-                        && preview_at.is_some_and(|n| gate.segment.len() >= n)
-                    {
+                    // A pause may trigger a preview, never a separate final
+                    // translation until the full silence threshold is reached.
+                    if gate.active && preview_at.is_some_and(|n| gate.segment.len() >= n) {
                         preview_at = None;
                         let _ = segment_sender.send((utterance_id, gate.segment.clone(), true));
                     }
@@ -729,12 +738,14 @@ pub(crate) struct SpeechGate {
     calibrated_frames: usize,
     speech_peak: f32,
     candidate_frames: u8,
+    candidate_samples: usize,
+    quiet_floor: f32,
     active: bool,
     silent_samples: usize,
     silence_threshold_samples: usize,
     submit_on_silence: bool,
     max_segment_samples: usize,
-    playback_start_threshold: Option<f32>,
+    playback_timing: Option<PlaybackTiming>,
     preroll: Vec<i16>,
     segment: Vec<i16>,
 }
@@ -769,12 +780,14 @@ impl SpeechGate {
             calibrated_frames: 0,
             speech_peak: 0.0,
             candidate_frames: 0,
+            candidate_samples: 0,
+            quiet_floor: f32::INFINITY,
             active: false,
             silent_samples: 0,
             silence_threshold_samples: (silence_seconds * SAMPLE_RATE as f32).round() as usize,
             submit_on_silence,
             max_segment_samples: SAMPLE_RATE * MAX_UTTERANCE_SECONDS,
-            playback_start_threshold: None,
+            playback_timing: None,
             preroll: Vec::new(),
             segment: Vec::new(),
         }
@@ -783,12 +796,10 @@ impl SpeechGate {
     /// Playback may already contain speech when monitoring starts and videos often
     /// have no full pause. Do not calibrate against that speech; submit bounded
     /// chunks so subtitles continue to appear during uninterrupted playback.
-    pub(crate) fn new_playback(silence_seconds: f32) -> Self {
-        let mut gate = Self::new(silence_seconds.min(0.2), true);
+    pub(crate) fn new_playback(timing: PlaybackTiming) -> Self {
+        let mut gate = Self::new(0.8, true);
         gate.calibrated_frames = CALIBRATION_FRAMES;
-        // Prefer a natural pause, with a hard limit for uninterrupted speech.
-        gate.max_segment_samples = SAMPLE_RATE * 5 / 2;
-        gate.playback_start_threshold = Some(120.0);
+        gate.playback_timing = Some(timing);
         gate
     }
 
@@ -815,20 +826,38 @@ impl SpeechGate {
                     completed: None,
                 };
             }
-            let threshold = self.playback_start_threshold.unwrap_or_else(|| {
-                (self.noise_floor * 1.35)
-                    .max(self.noise_floor + 40.0)
-                    .max(100.0)
-            });
+            let threshold = self
+                .playback_timing
+                .as_ref()
+                .map(|_| 120.0)
+                .unwrap_or_else(|| {
+                    (self.noise_floor * 1.35)
+                        .max(self.noise_floor + 40.0)
+                        .max(100.0)
+                });
             if rms >= threshold {
                 self.candidate_frames = self.candidate_frames.saturating_add(1);
+                self.candidate_samples += chunk.len();
             } else {
                 self.candidate_frames = 0;
-                if self.playback_start_threshold.is_none() {
+                self.candidate_samples = 0;
+                if self.playback_timing.is_none() {
                     self.noise_floor = self.noise_floor * 0.95 + rms * 0.05;
                 }
             }
-            if self.candidate_frames >= 2 {
+            // Two small capture packets can be a keyboard click. Keep the
+            // pre-roll, but require sustained sound for hands-free input.
+            if self.candidate_frames >= 2
+                && (self.playback_timing.is_some()
+                    || !self.submit_on_silence
+                    || self.candidate_samples >= SAMPLE_RATE * 80 / 1000)
+            {
+                self.candidate_samples = 0;
+                if let Some(timing) = &self.playback_timing {
+                    let (pause, limit) = *timing.0.lock().unwrap();
+                    self.silence_threshold_samples = (pause * SAMPLE_RATE as f32).round() as usize;
+                    self.max_segment_samples = (limit * SAMPLE_RATE as f32).round() as usize;
+                }
                 self.active = true;
                 self.speech_peak = rms;
                 self.candidate_frames = 0;
@@ -845,7 +874,7 @@ impl SpeechGate {
         }
         self.segment.extend_from_slice(chunk);
         self.speech_peak = rms.max(self.speech_peak * 0.99);
-        let silence_threshold = if self.playback_start_threshold.is_some() {
+        let silence_threshold = if self.playback_timing.is_some() {
             (self.speech_peak * 0.18).max(100.0)
         } else {
             // A single loud syllable must not make the quieter remainder of a
@@ -856,9 +885,11 @@ impl SpeechGate {
                 .max(100.0)
         };
         if rms < silence_threshold {
+            self.quiet_floor = self.quiet_floor.min(rms);
             self.silent_samples += chunk.len();
         } else {
             self.silent_samples = 0;
+            self.quiet_floor = f32::INFINITY;
         }
         if (self.submit_on_silence && self.silent_samples >= self.silence_threshold_samples)
             || self.segment.len() >= self.max_segment_samples
@@ -871,6 +902,12 @@ impl SpeechGate {
             let remove = self.silent_samples.saturating_sub(SAMPLE_RATE / 10);
             self.segment
                 .truncate(self.segment.len().saturating_sub(remove));
+            // A fan that started during speech may be louder than initial
+            // calibration. Learn only the quietest part of a confirmed pause.
+            if ended_by_silence && self.playback_timing.is_none() {
+                self.noise_floor = self.noise_floor.max(self.quiet_floor.min(900.0));
+            }
+            self.quiet_floor = f32::INFINITY;
             self.active = false;
             self.silent_samples = 0;
             self.speech_peak = 0.0;
@@ -1572,7 +1609,7 @@ mod tests {
     fn live_korean_playback_uses_hangul() {
         let mut session = super::start_playback(
             "sensevoice",
-            0.6,
+            super::PlaybackTiming::new(0.8, 5.0),
             super::Playback::Device(String::new()),
             "ko",
         )
@@ -1645,22 +1682,23 @@ mod tests {
     }
 
     #[test]
-    fn playback_finishes_after_two_hundred_ms_without_changing_mic() {
-        let mut gate = SpeechGate::new_playback(0.6);
+    fn playback_keeps_words_across_a_pause_without_changing_mic() {
+        let mut gate = SpeechGate::new_playback(super::PlaybackTiming::new(0.8, 5.0));
         let speech = vec![1200; SAMPLE_RATE / 10];
         let silence = vec![0; SAMPLE_RATE / 10];
         for _ in 0..6 {
             gate.push(&speech);
         }
-        assert!(gate.push(&silence).completed.is_none());
-        assert_eq!(
-            gate.push(&silence)
-                .completed
-                .unwrap()
-                .trailing_silence
-                .as_millis(),
-            200
-        );
+        for _ in 0..7 {
+            assert!(gate.push(&silence).completed.is_none());
+        }
+        assert!(!gate.push(&vec![800; SAMPLE_RATE / 10]).started);
+        for _ in 0..7 {
+            assert!(gate.push(&silence).completed.is_none());
+        }
+        let segment = gate.push(&silence).completed.unwrap();
+        assert!(segment.samples.contains(&1200) && segment.samples.contains(&800));
+        assert_eq!(segment.trailing_silence.as_millis(), 800);
         assert_eq!(
             SpeechGate::new(0.6, true).silence_threshold_samples,
             SAMPLE_RATE * 6 / 10
@@ -1668,8 +1706,38 @@ mod tests {
     }
 
     #[test]
+    fn subtitle_timing_changes_at_next_segment_without_interrupting_audio() {
+        let timing = super::PlaybackTiming::new(0.4, 2.5);
+        let mut gate = SpeechGate::new_playback(timing.clone());
+        let speech = [1000; SAMPLE_RATE / 10];
+        let quiet = [0; SAMPLE_RATE / 10];
+        gate.push(&speech);
+        assert!(gate.push(&speech).started);
+        timing.update(0.2, 1.5);
+        for _ in 0..3 {
+            assert!(gate.push(&quiet).completed.is_none());
+        }
+        assert_eq!(gate.push(&quiet).completed.unwrap().reason, "silence");
+        for _ in 0..14 {
+            assert!(gate.push(&speech).completed.is_none());
+        }
+        assert_eq!(gate.push(&speech).completed.unwrap().reason, "max_duration");
+        gate.push(&speech);
+        assert!(gate.push(&speech).started);
+        assert!(gate.push(&quiet).completed.is_none());
+        assert_eq!(
+            gate.push(&quiet)
+                .completed
+                .unwrap()
+                .trailing_silence
+                .as_millis(),
+            200
+        );
+    }
+
+    #[test]
     fn playback_gate_starts_during_existing_audio_and_submits_without_a_pause() {
-        let mut gate = SpeechGate::new_playback(0.6);
+        let mut gate = SpeechGate::new_playback(super::PlaybackTiming::new(0.8, 5.0));
         let playback = vec![1_000_i16; SAMPLE_RATE / 10];
         assert!(!gate.push(&playback).started);
         assert!(gate.push(&playback).started);
@@ -1682,7 +1750,7 @@ mod tests {
         }
         let completed = completed.expect("continuous playback should produce a subtitle segment");
         assert_eq!(completed.reason, "max_duration");
-        assert!(completed.samples.len() <= SAMPLE_RATE * 5 / 2 + playback.len());
+        assert!(completed.samples.len() <= SAMPLE_RATE * 5 + playback.len());
         assert!(!gate.push(&playback).started);
         assert!(gate.push(&playback).started);
     }
@@ -1693,7 +1761,7 @@ mod tests {
     fn playback_sample_reaches_sensevoice() {
         let mut session = super::start_playback(
             "sensevoice",
-            0.6,
+            super::PlaybackTiming::new(0.8, 5.0),
             super::Playback::Device(String::new()),
             "auto",
         )
@@ -1814,6 +1882,22 @@ mod tests {
     }
 
     #[test]
+    fn two_short_impulses_do_not_start_a_new_dictation() {
+        let mut gate = SpeechGate::new(0.6, true);
+        for _ in 0..5 {
+            gate.push(&[0; 160]);
+        }
+        for _ in 0..2 {
+            assert!(!gate.push(&[3000; 160]).started);
+        }
+        gate.push(&[0; 160]);
+        for _ in 0..7 {
+            assert!(!gate.push(&[1200; 160]).started);
+        }
+        assert!(gate.push(&[1200; 160]).started);
+    }
+
+    #[test]
     fn noise_after_quiet_start_counts_as_silence_after_speech() {
         let mut gate = SpeechGate::new(0.6, true);
         let quiet = vec![0_i16; SAMPLE_RATE / 10];
@@ -1831,6 +1915,11 @@ mod tests {
             assert!(gate.push(&noise).completed.is_none());
         }
         assert!(gate.push(&noise).completed.is_some());
+        for _ in 0..20 {
+            assert!(!gate.push(&noise).started);
+        }
+        gate.push(&speech);
+        assert!(gate.push(&speech).started);
     }
 
     #[test]

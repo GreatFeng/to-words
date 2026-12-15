@@ -453,6 +453,7 @@ pub(super) fn start_system_audio_worker(app: AppHandle) {
         let mut preview_id = 0;
         let mut session: Option<VoiceSession> = None;
         let mut active_settings = None;
+        let timing = voice::PlaybackTiming::new(0.8, 5.0);
         let mut generation = 0_u64;
         let mut latest_utterance = 0_u64;
         let mut latest_final_id = 0_u64;
@@ -496,9 +497,12 @@ pub(super) fn start_system_audio_worker(app: AppHandle) {
             }
             let source = subtitle_source(&config, track_active, tab);
             let browser_active = config.system_audio_monitor && source == SubtitleSource::Track;
+            timing.update(
+                config.system_audio_silence_seconds,
+                config.system_audio_max_segment_seconds,
+            );
             let settings = (
                 config.voice_backend.clone(),
-                config.voice_silence_seconds.to_bits(),
                 source.clone(),
                 recognition_language(&config).to_owned(),
             );
@@ -575,7 +579,7 @@ pub(super) fn start_system_audio_worker(app: AppHandle) {
                     };
                     match voice::start_playback(
                         &config.voice_backend,
-                        config.voice_silence_seconds,
+                        timing.clone(),
                         playback,
                         recognition_language(&config),
                     ) {
@@ -718,7 +722,10 @@ pub(super) fn start_system_audio_worker(app: AppHandle) {
                         }
                         let original = text.trim().to_owned();
                         if original.is_empty() || voice_word_cache::is_obviously_bad(&original) {
-                            translation.clear();
+                            // Noise in a later segment cannot invalidate a confirmed sentence.
+                            if latest_partial_id == id {
+                                translation.clear();
+                            }
                             empty_utterances = empty_utterances.saturating_add(1);
                             if let Some(active) = &session {
                                 active
@@ -765,8 +772,15 @@ pub(super) fn start_system_audio_worker(app: AppHandle) {
                         if browser_active || id < latest_partial_id {
                             continue;
                         }
-                        translation.clear();
+                        latest_final_id = id;
                         eprintln!("系统声音识别失败：{reason}");
+                        if !translation.provisional
+                            && !translation.complete
+                            && !translation.original.is_empty()
+                        {
+                            continue;
+                        }
+                        translation.clear();
                         show_subtitle(
                             &app,
                             VoiceDisplay {

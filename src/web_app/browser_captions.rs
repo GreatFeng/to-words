@@ -300,7 +300,13 @@ mod tests {
         bridge.poll_tab(true);
         assert!(bridge.tab_request(origin, &format!("start/{id}"), b"1"));
         let input = bridge.subscribe(bridge.generation).unwrap();
-        let mut session = start_playback("sensevoice", 0.6, Playback::Tab(input), "auto").unwrap();
+        let mut session = start_playback(
+            "sensevoice",
+            crate::platform::voice::PlaybackTiming::new(0.8, 5.0),
+            Playback::Tab(input),
+            "auto",
+        )
+        .unwrap();
         let pcm = std::process::Command::new("ffmpeg")
             .args([
                 "-loglevel",
@@ -373,7 +379,13 @@ mod tests {
             .unwrap();
         assert!(pcm.status.success());
         let (tx, rx) = mpsc::channel();
-        let mut session = start_playback("sensevoice", 0.6, Playback::Tab(rx), "auto").unwrap();
+        let mut session = start_playback(
+            "sensevoice",
+            crate::platform::voice::PlaybackTiming::new(0.8, 5.0),
+            Playback::Tab(rx),
+            "auto",
+        )
+        .unwrap();
         let start = Instant::now();
         let mut speech = None;
         let mut first = false;

@@ -39,6 +39,8 @@ pub(crate) struct UiConfig {
     pub(crate) system_audio_device: String,
     pub(crate) system_audio_source: AudioSource,
     pub(crate) system_audio_language: String,
+    pub(crate) system_audio_silence_seconds: f32,
+    pub(crate) system_audio_max_segment_seconds: f32,
     pub(crate) subtitle_font_size: f32,
     pub(crate) subtitle_bounds: Option<SubtitleBounds>,
     pub(crate) voice_silence_seconds: f32,
@@ -84,6 +86,8 @@ impl Default for UiConfig {
             system_audio_device: String::new(),
             system_audio_source: AudioSource::System,
             system_audio_language: "auto".into(),
+            system_audio_silence_seconds: 0.8,
+            system_audio_max_segment_seconds: 5.0,
             subtitle_font_size: 20.0,
             subtitle_bounds: None,
             voice_silence_seconds: 0.6,
@@ -236,6 +240,17 @@ impl UiConfig {
         }
         self.voice_silence_seconds =
             (self.voice_silence_seconds.clamp(0.2, 3.0) * 10.0).round() / 10.0;
+        self.system_audio_silence_seconds = if self.system_audio_silence_seconds.is_finite() {
+            (self.system_audio_silence_seconds.clamp(0.2, 3.0) * 10.0).round() / 10.0
+        } else {
+            0.8
+        };
+        self.system_audio_max_segment_seconds = if self.system_audio_max_segment_seconds.is_finite()
+        {
+            (self.system_audio_max_segment_seconds.clamp(1.0, 15.0) * 2.0).round() / 2.0
+        } else {
+            5.0
+        };
         if !self.command_silence_seconds.is_finite() {
             self.command_silence_seconds = 0.9;
         }
@@ -295,8 +310,16 @@ pub(crate) fn load_ui_config() -> Result<UiConfig> {
     let Some(content) = storage::load_setting("ui_config")? else {
         return Ok(UiConfig::default());
     };
+    parse_ui_config(&content)
+}
+
+fn parse_ui_config(content: &str) -> Result<UiConfig> {
     let mut config: UiConfig =
-        serde_json::from_str(&content).context("数据库中的 UI 设置格式错误")?;
+        serde_json::from_str(content).context("数据库中的 UI 设置格式错误")?;
+    // Preserve the previous effective pause until the two settings are saved separately.
+    if !content.contains("\"system_audio_silence_seconds\"") {
+        config.system_audio_silence_seconds = config.voice_silence_seconds.max(0.8);
+    }
     // 仅迁移旧设置。新设置若故意录制了相同快捷键，由保存时的冲突校验提示用户。
     if !content.contains("\"mic_tts\"") && config.hotkeys.voice.eq_ignore_ascii_case("ctrl+f12") {
         config.hotkeys.voice = "ctrl+alt+v".into();
@@ -366,6 +389,31 @@ pub(crate) fn web_query_position(_width: f32, _height: f32, _scale: f32) -> Opti
 mod tests {
     use super::UiConfig;
     use crate::ai::PolitenessLevel;
+
+    #[test]
+    fn subtitle_timing_migrates_and_round_trips_independently() {
+        let mut cfg = super::parse_ui_config(r#"{"voice_silence_seconds":1.3}"#).unwrap();
+        assert_eq!(cfg.system_audio_silence_seconds, 1.3);
+        assert_eq!(cfg.system_audio_max_segment_seconds, 5.0);
+        assert_eq!(
+            super::parse_ui_config("{}")
+                .unwrap()
+                .system_audio_silence_seconds,
+            0.8
+        );
+        cfg.system_audio_silence_seconds = 0.4;
+        cfg.system_audio_max_segment_seconds = 7.5;
+        let saved = super::parse_ui_config(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(saved.voice_silence_seconds, 1.3);
+        assert_eq!(saved.command_silence_seconds, 0.9);
+        assert_eq!(saved.system_audio_silence_seconds, 0.4);
+        assert_eq!(saved.system_audio_max_segment_seconds, 7.5);
+        cfg.system_audio_silence_seconds = 0.01;
+        cfg.system_audio_max_segment_seconds = 100.0;
+        let bounded = cfg.normalized();
+        assert_eq!(bounded.system_audio_silence_seconds, 0.2);
+        assert_eq!(bounded.system_audio_max_segment_seconds, 15.0);
+    }
 
     #[test]
     fn command_pause_is_independent_from_voice_input_pause() {

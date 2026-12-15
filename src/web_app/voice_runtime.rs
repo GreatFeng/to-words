@@ -576,6 +576,35 @@ pub(super) fn process_voice_text(
     true
 }
 
+// Capture events describe sound, not accepted input. Only a matching
+// translation can release the next sentence, including local dictionary hits.
+#[derive(Default)]
+struct DictationQueue {
+    pending: Option<u64>,
+    ready: VecDeque<(u64, String, UiConfig)>,
+}
+
+impl DictationQueue {
+    fn busy(&self) -> bool {
+        self.pending.is_some() || !self.ready.is_empty()
+    }
+
+    fn next(&mut self) -> Option<(u64, String, UiConfig)> {
+        if self.pending.is_some() {
+            return None;
+        }
+        self.ready.pop_front()
+    }
+
+    fn finish(&mut self, id: u64) -> bool {
+        if self.pending != Some(id) {
+            return false;
+        }
+        self.pending = None;
+        true
+    }
+}
+
 pub(super) fn start_voice_worker(app: AppHandle, controls: Receiver<VoiceControl>) {
     std::thread::spawn(move || {
         let (translation_tx, translation_rx) = mpsc::channel::<VoiceTranslation>();
@@ -594,7 +623,7 @@ pub(super) fn start_voice_worker(app: AppHandle, controls: Receiver<VoiceControl
         let mut session_id = 0_u64;
         let mut latest_utterance = 0_u64;
         let mut utterance_starts = HashMap::<u64, Instant>::new();
-        let mut ai_pending = 0_usize;
+        let mut dictation = DictationQueue::default();
         let mut lookup = VoiceLookup::default();
         let mut context = VecDeque::<String>::new();
         let mut hide_at: Option<Instant> = None;
@@ -703,7 +732,7 @@ pub(super) fn start_voice_worker(app: AppHandle, controls: Receiver<VoiceControl
                     session_id = session_id.wrapping_add(1);
                     latest_utterance = 0;
                     utterance_starts.clear();
-                    ai_pending = 0;
+                    dictation = DictationQueue::default();
                     context.clear();
                     match begin_normal_recording(&app, false) {
                         Ok((started, hold)) => {
@@ -771,22 +800,22 @@ pub(super) fn start_voice_worker(app: AppHandle, controls: Receiver<VoiceControl
                             }
                             continue;
                         }
+                        if dictation.busy() {
+                            continue;
+                        }
                         show_voice(
                             &app,
                             VoiceDisplay {
                                 original: String::new(),
                                 result: String::new(),
-                                status: if command_mode {
-                                    "请说出要修改的设置…"
-                                } else {
-                                    "已检测到语音，等待停顿…"
-                                }
-                                .into(),
+                                status: "已检测到语音，等待停顿…".into(),
                             },
                         );
                         hide_at = None;
                     }
-                    VoiceEvent::Recognizing(id) if id == latest_utterance => {
+                    VoiceEvent::Recognizing(id)
+                        if id == latest_utterance && (command_mode || !dictation.busy()) =>
+                    {
                         if command_mode {
                             show_voice(
                                 &app,
@@ -917,7 +946,7 @@ pub(super) fn start_voice_worker(app: AppHandle, controls: Receiver<VoiceControl
                             if let Some(active) = &session {
                                 active.trace.record(id, "self_tts_echo", None, "filtered");
                             }
-                            if id == latest_utterance {
+                            if id == latest_utterance && !dictation.busy() {
                                 show_voice(
                                     &app,
                                     VoiceDisplay {
@@ -930,39 +959,21 @@ pub(super) fn start_voice_worker(app: AppHandle, controls: Receiver<VoiceControl
                             }
                             continue;
                         }
-                        if id == latest_utterance {
-                            show_voice(
-                                &app,
-                                VoiceDisplay {
-                                    original: original.clone(),
-                                    result: String::new(),
-                                    status: "正在查询本地词库…".into(),
-                                },
-                            );
+                        if voice_word_cache::is_obviously_bad(&original) {
+                            if !dictation.busy() && id == latest_utterance {
+                                show_voice(
+                                    &app,
+                                    VoiceDisplay {
+                                        status: "没有识别到清晰的语音".into(),
+                                        ..Default::default()
+                                    },
+                                );
+                                hide_at = Some(Instant::now() + Duration::from_secs(1));
+                            }
+                            continue;
                         }
-                        let previous = context.back().cloned();
-                        context.push_back(original.clone());
-                        if context.len() > 20 {
-                            context.pop_front();
-                        }
-                        let config = match app.state::<WebState>().config.lock() {
-                            Ok(config) => config.clone(),
-                            Err(_) => continue,
-                        };
-                        if process_voice_text(
-                            &app,
-                            &mut lookup,
-                            &config,
-                            session_id,
-                            id,
-                            original,
-                            previous,
-                            &translation_tx,
-                        ) {
-                            ai_pending += 1;
-                            hide_at = None;
-                        } else {
-                            hide_at = Some(Instant::now() + Duration::from_secs(1));
+                        if let Ok(config) = app.state::<WebState>().config.lock() {
+                            dictation.ready.push_back((id, original, config.clone()));
                         }
                     }
                     VoiceEvent::Utterance(id, Err(reason)) => {
@@ -979,6 +990,9 @@ pub(super) fn start_voice_worker(app: AppHandle, controls: Receiver<VoiceControl
                                 command_feedback_until =
                                     Some(Instant::now() + Duration::from_secs(2));
                             }
+                            continue;
+                        }
+                        if dictation.busy() {
                             continue;
                         }
                         show_voice(
@@ -1007,7 +1021,7 @@ pub(super) fn start_voice_worker(app: AppHandle, controls: Receiver<VoiceControl
                             }
                             continue;
                         }
-                        if id == latest_utterance {
+                        if id == latest_utterance && !dictation.busy() {
                             show_voice(
                                 &app,
                                 VoiceDisplay {
@@ -1064,7 +1078,7 @@ pub(super) fn start_voice_worker(app: AppHandle, controls: Receiver<VoiceControl
                                 },
                             );
                             hide_at = Some(Instant::now() + Duration::from_secs(5));
-                        } else if ai_pending == 0 && !command_ai_pending && hide_at.is_none() {
+                        } else if !dictation.busy() && !command_ai_pending && hide_at.is_none() {
                             hide_at = Some(Instant::now() + Duration::from_secs(1));
                         }
                     }
@@ -1087,7 +1101,7 @@ pub(super) fn start_voice_worker(app: AppHandle, controls: Receiver<VoiceControl
                 session_id = session_id.wrapping_add(1);
                 latest_utterance = 0;
                 utterance_starts.clear();
-                ai_pending = 0;
+                dictation = DictationQueue::default();
                 context.clear();
                 match begin_normal_recording(&app, true) {
                     Ok((started, hold)) => {
@@ -1118,7 +1132,7 @@ pub(super) fn start_voice_worker(app: AppHandle, controls: Receiver<VoiceControl
                 latest_utterance = 0;
                 utterance_starts.clear();
                 command_fragment = None;
-                ai_pending = 0;
+                dictation = DictationQueue::default();
                 context.clear();
                 match begin_command_recording(&app) {
                     Ok(started) => {
@@ -1444,7 +1458,9 @@ pub(super) fn start_voice_worker(app: AppHandle, controls: Receiver<VoiceControl
                 if translated.session_id != session_id || pending_command || command_mode {
                     continue;
                 }
-                ai_pending = ai_pending.saturating_sub(1);
+                if !dictation.finish(translated.utterance_id) {
+                    continue;
+                }
                 match translated.result {
                     Ok(candidate) => {
                         if let Some(sender) = app
@@ -1465,17 +1481,10 @@ pub(super) fn start_voice_worker(app: AppHandle, controls: Receiver<VoiceControl
                             Ok(config) => config.clone(),
                             Err(_) => continue,
                         };
-                        if translated.utterance_id == latest_utterance {
-                            output_voice(
-                                &app,
-                                translated.recognized,
-                                candidate.translated,
-                                &config,
-                            );
-                            hide_at = Some(Instant::now() + Duration::from_secs(1));
-                        }
+                        output_voice(&app, translated.recognized, candidate.translated, &config);
+                        hide_at = Some(Instant::now() + Duration::from_secs(1));
                     }
-                    Err(reason) if translated.utterance_id == latest_utterance => {
+                    Err(reason) => {
                         show_voice(
                             &app,
                             VoiceDisplay {
@@ -1486,12 +1495,44 @@ pub(super) fn start_voice_worker(app: AppHandle, controls: Receiver<VoiceControl
                         );
                         hide_at = Some(Instant::now() + Duration::from_secs(1));
                     }
-                    Err(_) => {}
+                }
+            }
+            if !pending_command
+                && !command_mode
+                && let Some((id, original, config)) = dictation.next()
+            {
+                show_voice(
+                    &app,
+                    VoiceDisplay {
+                        original: original.clone(),
+                        status: "正在查询本地词库…".into(),
+                        ..Default::default()
+                    },
+                );
+                let previous = context.back().cloned();
+                context.push_back(original.clone());
+                if context.len() > 20 {
+                    context.pop_front();
+                }
+                if process_voice_text(
+                    &app,
+                    &mut lookup,
+                    &config,
+                    session_id,
+                    id,
+                    original,
+                    previous,
+                    &translation_tx,
+                ) {
+                    dictation.pending = Some(id);
+                    hide_at = None;
+                } else {
+                    hide_at = Some(Instant::now() + Duration::from_secs(1));
                 }
             }
             if resume_command_after_voice
                 && session.is_none()
-                && ai_pending == 0
+                && !dictation.busy()
                 && hide_at.is_none_or(|deadline| Instant::now() >= deadline)
             {
                 resume_command_after_voice = false;
@@ -1505,4 +1546,25 @@ pub(super) fn start_voice_worker(app: AppHandle, controls: Receiver<VoiceControl
             std::thread::sleep(Duration::from_millis(25));
         }
     });
+}
+
+#[cfg(test)]
+mod dictation_tests {
+    use super::*;
+    #[test]
+    fn newer_audio_cannot_displace_an_inflight_translation() {
+        let mut q = DictationQueue::default();
+        q.pending = Some(1);
+        assert!(q.busy());
+        assert!(!q.finish(2));
+        for id in [3, 4] {
+            q.ready.push_back((id, "继续".into(), UiConfig::default()));
+        }
+        assert!(q.next().is_none());
+        assert!(q.finish(1));
+        assert!(!q.finish(1));
+        assert_eq!(q.next().unwrap().0, 3);
+        assert_eq!(q.next().unwrap().0, 4);
+        assert!(!q.busy());
+    }
 }

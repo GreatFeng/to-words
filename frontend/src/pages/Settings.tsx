@@ -589,6 +589,8 @@ export function SettingsPage() {
                 <option value="ko">{label("韩语")}</option>
               </select>
             </label>
+            <Slider label={label("连续语音最长分段")} hint={label("达到上限就会分段，即使还在说话。调短可更快看到完整译文，调长可保留更多上下文。")} value={config.system_audio_max_segment_seconds} min={1} max={15} step={0.5} unit="s" onChange={value => update("system_audio_max_segment_seconds", value)} />
+            <Slider label={label("断句等待时间")} hint={label("停顿达到此时长才断句。聊天时经常停顿可调长，仍会在分段上限处断句。")} value={config.system_audio_silence_seconds} min={0.2} max={3} step={0.1} unit="s" onChange={value => update("system_audio_silence_seconds", value)} />
             {(config.system_audio_source.kind === "system" || config.system_audio_source.kind === "prefer_captions") &&
               playbackDevice(label("系统声音播放设备"))}
           </div>}
